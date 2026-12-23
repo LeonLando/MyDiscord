@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+dist/
+dist-ssr/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Local data & logs
+*.log
+.DS_Store
+Thumbs.db
+release-artifacts/
+*.tmp
+*.key
+.env

@@ -1,0 +1,1252 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import {
+  Check,
+  Copy,
+  Crown,
+  Download,
+  Hash,
+  Headphones,
+  HeadphoneOff,
+  Mic,
+  MicOff,
+  Monitor,
+  MonitorOff,
+  Paperclip,
+  Phone,
+  PhoneOff,
+  Radio,
+  RefreshCw,
+  Search,
+  Send,
+  Settings,
+  UserPlus,
+  Volume2,
+  X,
+} from "lucide-react";
+import {
+  connectionLabel,
+  formatTime,
+  type AppSettings,
+  type AttachmentInfo,
+  type BootstrapState,
+  type ChatMessage,
+  type LocalUpdateArtifact,
+  type PeerStatus,
+  type ReactionInfo,
+  type RoomConfig,
+  type ToastNotice,
+  type UpdateCheckResult,
+  type UserProfile,
+} from "./types";
+import { useWebRTC } from "./hooks/useWebRTC";
+import { WelcomeModal } from "./components/WelcomeModal";
+import { SettingsModal } from "./components/SettingsModal";
+import { ScreenStage, type StreamSourceItem } from "./components/ScreenStage";
+import { MessageItem } from "./components/MessageItem";
+
+function playBeep(freq = 540, duration = 0.08) {
+  try {
+    const ctx = new AudioContext();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.frequency.value = freq;
+    gain.gain.value = 0.05;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + duration);
+    setTimeout(() => ctx.close().catch(() => {}), 200);
+  } catch {}
+}
+
+export default function App() {
+  const [loading, setLoading] = useState(true);
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [localPeerId, setLocalPeerId] = useState("");
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [room, setRoom] = useState<RoomConfig | null>(null);
+  const [inviteCode, setInviteCode] = useState<string | null>(null);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [peers, setPeers] = useState<PeerStatus[]>([]);
+  const [coordinatorPeerId, setCoordinatorPeerId] = useState<string | null>(null);
+  const [localUpdate, setLocalUpdate] = useState<LocalUpdateArtifact | null>(null);
+
+  const [composerText, setComposerText] = useState("");
+  const [pendingFiles, setPendingFiles] = useState<string[]>([]);
+  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+
+  // Search
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<ChatMessage[]>([]);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+
+  // Modals / Popovers
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [joinOtherCode, setJoinOtherCode] = useState("");
+  const [volumePopover, setVolumePopover] = useState<{ peer: PeerStatus; x: number; y: number } | null>(null);
+
+  // Screen stage
+  const [stageVisible, setStageVisible] = useState(true);
+  const [activeStageId, setActiveStageId] = useState<string | null>(null);
+
+  // Downloads & updates
+  const [fileProgress, setFileProgress] = useState<Record<string, number>>({});
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<number | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+
+  const [toasts, setToasts] = useState<ToastNotice[]>([]);
+
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const settingsRef = useRef<AppSettings | null>(null);
+  settingsRef.current = settings;
+
+  const pushToast = useCallback((text: string, kind: "info" | "success" | "warn" | "error" = "info") => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setToasts((prev) => [...prev.slice(-4), { id, text, kind }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const defaultSettings: AppSettings = useMemo(
+    () => ({
+      micDeviceId: "",
+      speakerDeviceId: "",
+      noiseSuppression: true,
+      echoCancellation: true,
+      autoGainControl: true,
+      inputMode: "vad",
+      pttKey: "KeyV",
+      vadThreshold: 0.06,
+      peerVolumes: {},
+      screenResolution: "1080p",
+      screenFps: 30,
+      screenShareAudio: true,
+      showStreamStats: false,
+      networkMode: "auto",
+      enableLanDiscovery: true,
+      customRelayUrl: "",
+      stunServers: [
+        "stun:stun.l.google.com:19302",
+        "stun:stun1.l.google.com:19302",
+        "stun:stun.cloudflare.com:3478",
+      ],
+      turnServer: null,
+      autoReconnect: true,
+      autoCheckUpdates: true,
+      updatePriority: "p2p_first",
+      githubRepo: "LeonLando/MyDiscord",
+      shareUpdatesP2p: true,
+      notifyMessages: true,
+      notifyPeerJoin: true,
+      compactMode: false,
+      soundEffects: true,
+    }),
+    []
+  );
+
+  const rtc = useWebRTC({
+    localPeerId,
+    peers,
+    settings: settings || defaultSettings,
+    onToast: pushToast,
+  });
+
+  const handleCheckUpdates = useCallback(
+    async (silent = false) => {
+      setCheckingUpdate(true);
+      try {
+        const res = await invoke<UpdateCheckResult>("check_for_updates");
+        setUpdateCheck(res);
+        if (res.updateAvailable) {
+          setUpdateBannerDismissed(false);
+          if (!silent) {
+            pushToast(
+              `Доступно обновление v${res.latestVersion} (${res.source === "p2p" ? "P2P" : "GitHub"})`,
+              "success"
+            );
+          }
+        } else if (!silent) {
+          pushToast("У вас последняя версия", "info");
+        }
+      } catch (e) {
+        if (!silent) pushToast(String(e), "warn");
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [pushToast]
+  );
+
+  // Bootstrap app state on launch
+  useEffect(() => {
+    invoke<BootstrapState>("get_bootstrap_state")
+      .then((st) => {
+        setAppVersion(st.appVersion);
+        setLocalPeerId(st.localPeerId);
+        setProfile(st.profile);
+        setRoom(st.room);
+        setInviteCode(st.inviteCode);
+        setSettings(st.settings);
+        setLocalUpdate(st.localUpdateArtifact);
+        setMessages(st.messages);
+        setPeers(st.peers);
+        setCoordinatorPeerId(st.coordinatorPeerId);
+        setLoading(false);
+
+        if (st.settings.autoCheckUpdates) {
+          setTimeout(() => {
+            handleCheckUpdates(true);
+          }, 2200);
+        }
+      })
+      .catch((e) => {
+        pushToast(`Ошибка запуска: ${String(e)}`, "error");
+        setLoading(false);
+      });
+  }, [handleCheckUpdates, pushToast]);
+
+  // Subscribe to backend events
+  useEffect(() => {
+    const unlisteners: Promise<() => void>[] = [];
+
+    unlisteners.push(
+      listen<{ peers: PeerStatus[]; coordinatorPeerId: string | null }>("peers-updated", (ev) => {
+        setPeers(ev.payload.peers);
+        setCoordinatorPeerId(ev.payload.coordinatorPeerId);
+      })
+    );
+
+    unlisteners.push(
+      listen<{ peerId: string; name: string }>("peer-connected", (ev) => {
+        if (settingsRef.current?.notifyPeerJoin) {
+          pushToast(`${ev.payload.name} подключился`, "success");
+        }
+        if (settingsRef.current?.soundEffects) playBeep(620, 0.08);
+      })
+    );
+
+    unlisteners.push(
+      listen<{ peerId: string; name: string }>("peer-disconnected", (ev) => {
+        if (settingsRef.current?.notifyPeerJoin) {
+          pushToast(`${ev.payload.name} вышел`, "info");
+        }
+      })
+    );
+
+    unlisteners.push(
+      listen<ChatMessage>("chat-message", (ev) => {
+        const msg = ev.payload;
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === msg.id)) return prev;
+          return [...prev, msg].sort((a, b) => a.createdAt - b.createdAt);
+        });
+        if (document.hidden && settingsRef.current?.notifyMessages) {
+          pushToast(`${msg.authorName}: ${msg.content || "Файл"}`, "info");
+        }
+        if (settingsRef.current?.soundEffects) playBeep(460, 0.06);
+      })
+    );
+
+    unlisteners.push(
+      listen<ReactionInfo>("chat-reaction", (ev) => {
+        const r = ev.payload;
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== r.messageId) return m;
+            const filtered = m.reactions.filter(
+              (old) => !(old.emoji === r.emoji && old.authorId === r.authorId)
+            );
+            return { ...m, reactions: [...filtered, r] };
+          })
+        );
+      })
+    );
+
+    unlisteners.push(
+      listen<{ id: string; percent: number }>("file-download-progress", (ev) => {
+        setFileProgress((prev) => ({ ...prev, [ev.payload.id]: ev.payload.percent }));
+      })
+    );
+
+    unlisteners.push(
+      listen<{ percent: number }>("update-download-progress", (ev) => {
+        setUpdateProgress(ev.payload.percent);
+      })
+    );
+
+    unlisteners.push(
+      listen<{ reason: string }>("update-fallback", () => {
+        pushToast("P2P-передача прервалась — переключаемся на GitHub...", "warn");
+      })
+    );
+
+    unlisteners.push(
+      listen<{ version: string }>("peer-update-available", () => {
+        if (settingsRef.current?.autoCheckUpdates) {
+          handleCheckUpdates(true);
+        }
+      })
+    );
+
+    unlisteners.push(
+      listen<LocalUpdateArtifact>("local-update-changed", (ev) => {
+        setLocalUpdate(ev.payload);
+      })
+    );
+
+    // Tauri native drag-and-drop files
+    const webview = getCurrentWebview();
+    unlisteners.push(
+      webview.onDragDropEvent((event) => {
+        if (event.payload.type === "over") {
+          setDragOver(true);
+        } else if (event.payload.type === "leave") {
+          setDragOver(false);
+        } else if (event.payload.type === "drop") {
+          setDragOver(false);
+          const paths = event.payload.paths;
+          if (paths && paths.length > 0) {
+            setPendingFiles((prev) => [...prev, ...paths]);
+          }
+        }
+      })
+    );
+
+    return () => {
+      for (const p of unlisteners) p.then((fn) => fn()).catch(() => {});
+    };
+  }, [handleCheckUpdates, pushToast]);
+
+  // Auto-scroll to bottom on new messages (only when not searching)
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [messages.length, searchQuery]);
+
+  // Live debounced search via SQLite
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchResults([]);
+      return;
+    }
+    const t = window.setTimeout(() => {
+      invoke<ChatMessage[]>("search_messages", { query: q })
+        .then(setSearchResults)
+        .catch(() => {});
+    }, 180);
+    return () => window.clearTimeout(t);
+  }, [searchQuery]);
+
+  // Screen stage sources
+  const streamSources: StreamSourceItem[] = useMemo(() => {
+    const list: StreamSourceItem[] = [];
+    for (const [peerId, stream] of Object.entries(rtc.remoteScreens)) {
+      const p = peers.find((x) => x.peerId === peerId);
+      list.push({
+        id: peerId,
+        label: `Экран: ${p?.name || "Друг"}`,
+        stream,
+        isSelf: false,
+        stats: rtc.streamStats[peerId],
+      });
+    }
+    if (rtc.localScreenStream) {
+      list.push({
+        id: "self",
+        label: "Ваш экран (предпросмотр)",
+        stream: rtc.localScreenStream,
+        isSelf: true,
+      });
+    }
+    return list;
+  }, [rtc.remoteScreens, rtc.localScreenStream, rtc.streamStats, peers]);
+
+  useEffect(() => {
+    if (streamSources.length > 0 && !activeStageId) {
+      setActiveStageId(streamSources[0].id);
+      setStageVisible(true);
+    } else if (streamSources.length === 0) {
+      setActiveStageId(null);
+    }
+  }, [streamSources, activeStageId]);
+
+  // Handlers
+  const handleCreateRoom = async (name: string, color: string, roomName: string) => {
+    const p = await invoke<UserProfile>("save_profile", { name, color });
+    setProfile(p);
+    const res = await invoke<{ room: RoomConfig; inviteCode: string }>("create_room", { roomName });
+    setRoom(res.room);
+    setInviteCode(res.inviteCode);
+    setMessages([]);
+    setInviteModalOpen(true);
+    pushToast("Комната создана! Скопируйте код и отправьте друзьям", "success");
+  };
+
+  const handleJoinRoom = async (name: string, color: string, code: string) => {
+    const p = await invoke<UserProfile>("save_profile", { name, color });
+    setProfile(p);
+    const res = await invoke<{ room: RoomConfig; inviteCode: string; messages: ChatMessage[] }>(
+      "join_room_by_invite",
+      { inviteCode: code }
+    );
+    setRoom(res.room);
+    setInviteCode(res.inviteCode);
+    setMessages(res.messages);
+    pushToast(`Подключаемся к комнате «${res.room.roomName}»...`, "success");
+  };
+
+  const handleSendMessage = async () => {
+    const text = composerText.trim();
+    if (!text && pendingFiles.length === 0) return;
+    try {
+      const msg = await invoke<ChatMessage>("send_message", {
+        content: text,
+        replyToId: replyTo?.id || null,
+        filePaths: pendingFiles,
+      });
+      setMessages((prev) => [...prev, msg]);
+      setComposerText("");
+      setPendingFiles([]);
+      setReplyTo(null);
+      composerRef.current?.focus();
+    } catch (e) {
+      pushToast(`Не удалось отправить: ${String(e)}`, "error");
+    }
+  };
+
+  const handlePickFiles = async () => {
+    try {
+      const sel = await openDialog({ multiple: true });
+      if (!sel) return;
+      const arr = Array.isArray(sel) ? sel : [sel];
+      setPendingFiles((prev) => [...prev, ...arr]);
+    } catch {}
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith("image/")) {
+        e.preventDefault();
+        const file = item.getAsFile();
+        if (!file) continue;
+        const reader = new FileReader();
+        reader.onload = async () => {
+          const dataUrl = String(reader.result || "");
+          const base64 = dataUrl.split(",")[1];
+          if (!base64) return;
+          try {
+            const msg = await invoke<ChatMessage>("send_clipboard_image", {
+              base64Data: base64,
+              mimeType: file.type,
+              content: composerText.trim(),
+            });
+            setMessages((prev) => [...prev, msg]);
+            setComposerText("");
+            pushToast("Скриншот отправлен", "success");
+          } catch (err) {
+            pushToast(`Ошибка отправки скриншота: ${String(err)}`, "error");
+          }
+        };
+        reader.readAsDataURL(file);
+        return;
+      }
+    }
+  };
+
+  const handleToggleReaction = async (messageId: string, emoji: string, remove: boolean) => {
+    try {
+      const r = await invoke<ReactionInfo>("toggle_reaction", { messageId, emoji, remove });
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== r.messageId) return m;
+          const filtered = m.reactions.filter(
+            (old) => !(old.emoji === r.emoji && old.authorId === r.authorId)
+          );
+          return { ...m, reactions: [...filtered, r] };
+        })
+      );
+    } catch (e) {
+      pushToast(`Ошибка реакции: ${String(e)}`, "error");
+    }
+  };
+
+  const handleDownloadAttachment = async (att: AttachmentInfo) => {
+    setFileProgress((prev) => ({ ...prev, [att.id]: 1 }));
+    try {
+      const path = await invoke<string>("download_attachment", { attachmentId: att.id });
+      setFileProgress((prev) => ({ ...prev, [att.id]: 100 }));
+      setMessages((prev) =>
+        prev.map((m) => ({
+          ...m,
+          attachments: m.attachments.map((a) =>
+            a.id === att.id ? { ...a, localPath: path } : a
+          ),
+        }))
+      );
+      pushToast(`Скачано: ${att.fileName}`, "success");
+    } catch (e) {
+      setFileProgress((prev) => {
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+      pushToast(`Не удалось скачать файл: ${String(e)}`, "error");
+    }
+  };
+
+  const handleJumpToMessage = (id: string) => {
+    const el = document.getElementById(`msg-${id}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      setHighlightedMsgId(id);
+      setTimeout(() => setHighlightedMsgId(null), 1700);
+    }
+  };
+
+  const handleSaveSettings = async (next: AppSettings) => {
+    const saved = await invoke<AppSettings>("save_settings", { settings: next });
+    setSettings(saved);
+  };
+
+  const handleSaveProfile = async (name: string, color: string) => {
+    const saved = await invoke<UserProfile>("save_profile", { name, color });
+    setProfile(saved);
+  };
+
+  const handleCopyInvite = async () => {
+    try {
+      const fresh = await invoke<string>("get_invite_code");
+      setInviteCode(fresh);
+      await navigator.clipboard.writeText(fresh);
+      setCopiedInvite(true);
+      pushToast("Код приглашения скопирован!", "success");
+      setTimeout(() => setCopiedInvite(false), 2000);
+    } catch (e) {
+      pushToast(String(e), "error");
+    }
+  };
+
+  const handleInstallUpdate = async (info: UpdateCheckResult) => {
+    setUpdateProgress(1);
+    pushToast(
+      `Скачиваем обновление v${info.latestVersion} (${
+        info.source === "p2p" ? "напрямую от друга" : "с GitHub"
+      })...`,
+      "info"
+    );
+    try {
+      await invoke("download_and_install_update", { info });
+    } catch (e) {
+      setUpdateProgress(null);
+      pushToast(`Ошибка обновления: ${String(e)}`, "error");
+    }
+  };
+
+  const handlePeerVolumeChange = async (peerId: string, volume: number) => {
+    if (!settings) return;
+    const next: AppSettings = {
+      ...settings,
+      peerVolumes: { ...settings.peerVolumes, [peerId]: volume },
+    };
+    setSettings(next);
+    invoke("save_settings", { settings: next }).catch(() => {});
+  };
+
+  const localIsCoordinator = coordinatorPeerId === localPeerId;
+  const connectedPeers = peers.filter((p) => p.connected);
+  const voicePeers = connectedPeers.filter((p) => p.inVoice);
+  const offlinePeers = peers.filter((p) => !p.connected);
+  const msgById = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
+
+  if (loading || !settings) {
+    return (
+      <div className="app-shell" style={{ alignItems: "center", justifyContent: "center", flexDirection: "column", gap: 12 }}>
+        <div className="room-logo" style={{ width: 48, height: 48 }}>
+          <Radio size={24} color="#fff" />
+        </div>
+        <div style={{ color: "var(--text-subtle)", fontWeight: 600 }}>Запуск MyDiscord...</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell" onClick={() => volumePopover && setVolumePopover(null)}>
+      {dragOver && (
+        <div className="drop-overlay">
+          <div className="drop-overlay-box">
+            <Paperclip size={40} color="#8b95ff" />
+            <h3>Отпустите файлы для отправки</h3>
+            <p>Они добавятся в текущее сообщение</p>
+          </div>
+        </div>
+      )}
+
+      {(!profile || !room) && (
+        <WelcomeModal
+          initialName={profile?.name}
+          initialColor={profile?.color}
+          onCreate={handleCreateRoom}
+          onJoin={handleJoinRoom}
+        />
+      )}
+
+      {/* SIDEBAR */}
+      <aside className="sidebar">
+        <div className="sidebar-header">
+          <div className="room-title-wrap">
+            <div className="room-logo">
+              <Radio size={15} color="#fff" />
+            </div>
+            <span className="room-title">{room?.roomName || "MyDiscord"}</span>
+          </div>
+          <button
+            className="icon-btn"
+            title="Пригласить друга"
+            onClick={async () => {
+              setInviteModalOpen(true);
+              if (room) {
+                invoke<string>("get_invite_code").then(setInviteCode).catch(() => {});
+              }
+            }}
+          >
+            <UserPlus size={17} />
+          </button>
+        </div>
+
+        <div className="sidebar-scroll">
+          {/* Voice section */}
+          <div>
+            <div className="section-header">
+              <span>Голосовой канал</span>
+              <span>{voicePeers.length + (rtc.inVoice ? 1 : 0)}</span>
+            </div>
+
+            <div className="voice-card">
+              {!rtc.inVoice ? (
+                <button className="voice-action-btn join" onClick={rtc.joinVoice}>
+                  <Phone size={15} />
+                  Войти в голос
+                </button>
+              ) : (
+                <button className="voice-action-btn leave" onClick={rtc.leaveVoice}>
+                  <PhoneOff size={15} />
+                  Выйти из голоса
+                </button>
+              )}
+
+              {(rtc.inVoice || voicePeers.length > 0) && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 8 }}>
+                  {rtc.inVoice && profile && (
+                    <div className="peer-row">
+                      <div
+                        className={`avatar sm ${rtc.localSpeaking ? "speaking" : ""}`}
+                        style={{ background: profile.color }}
+                      >
+                        {profile.name.charAt(0).toUpperCase()}
+                      </div>
+                      <div className="peer-info">
+                        <div className="peer-name-line">
+                          <span className="peer-name">{profile.name} (вы)</span>
+                          {localIsCoordinator && (
+                            <span title="Вы сейчас координатор комнаты" style={{ display: "flex" }}>
+                              <Crown size={12} color="#f0b232" />
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        {rtc.screenSharing && (
+                          <span
+                            className="live-pill"
+                            onClick={() => {
+                              setActiveStageId("self");
+                              setStageVisible(true);
+                            }}
+                          >
+                            ЭФИР
+                          </span>
+                        )}
+                        {rtc.muted && <MicOff size={13} color="var(--red)" />}
+                        {rtc.deafened && <HeadphoneOff size={13} color="var(--red)" />}
+                      </div>
+                    </div>
+                  )}
+
+                  {voicePeers.map((p) => {
+                    const speaking = !!rtc.speakingPeers[p.peerId];
+                    const ice = rtc.iceStates[p.peerId];
+                    return (
+                      <div
+                        key={p.peerId}
+                        className="peer-row"
+                        style={{ cursor: "pointer" }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setVolumePopover({ peer: p, x: e.clientX, y: e.clientY });
+                        }}
+                        title="Клик — громкость этого друга"
+                      >
+                        <div
+                          className={`avatar sm ${speaking ? "speaking" : ""}`}
+                          style={{ background: p.color }}
+                        >
+                          {p.name.charAt(0).toUpperCase()}
+                        </div>
+                        <div className="peer-info">
+                          <div className="peer-name-line">
+                            <span className="peer-name">{p.name}</span>
+                            {p.isCoordinator && <Crown size={12} color="#f0b232" />}
+                          </div>
+                          {ice && (
+                            <div className="peer-sub">
+                              <span style={{ color: ice.state === "connected" || ice.state === "completed" ? "var(--green)" : "var(--yellow)" }}>
+                                {ice.state === "connected" || ice.state === "completed"
+                                  ? ice.kind === "relay"
+                                    ? "Через Relay"
+                                    : "Голос напрямую"
+                                  : "Соединение..."}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                          {p.screenSharing && (
+                            <span
+                              className="live-pill"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActiveStageId(p.peerId);
+                                setStageVisible(true);
+                              }}
+                            >
+                              ЭФИР
+                            </span>
+                          )}
+                          {p.muted && <MicOff size={13} color="var(--red)" />}
+                          {p.deafened && <HeadphoneOff size={13} color="var(--red)" />}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Online friends */}
+          <div>
+            <div className="section-header">
+              <span>В сети — {connectedPeers.length + 1}</span>
+              <button
+                className="icon-btn"
+                style={{ width: 20, height: 20 }}
+                title="Переподключить друзей"
+                onClick={() => invoke("reconnect_all_peers").then(() => pushToast("Пробуем переподключиться к друзьям...", "info"))}
+              >
+                <RefreshCw size={12} />
+              </button>
+            </div>
+
+            {profile && (
+              <div className="peer-row">
+                <div className="avatar" style={{ background: profile.color }}>
+                  {profile.name.charAt(0).toUpperCase()}
+                  <span className="status-dot" style={{ background: "var(--green)" }} />
+                </div>
+                <div className="peer-info">
+                  <div className="peer-name-line">
+                    <span className="peer-name">{profile.name}</span>
+                    {localIsCoordinator && <Crown size={12} color="#f0b232" />}
+                  </div>
+                  <div className="peer-sub">Вы • v{appVersion}</div>
+                </div>
+              </div>
+            )}
+
+            {connectedPeers.map((p) => {
+              const c = connectionLabel(p.connectionKind);
+              return (
+                <div
+                  key={p.peerId}
+                  className="peer-row"
+                  style={{ cursor: "pointer" }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setVolumePopover({ peer: p, x: e.clientX, y: e.clientY });
+                  }}
+                >
+                  <div className="avatar" style={{ background: p.color }}>
+                    {p.name.charAt(0).toUpperCase()}
+                    <span className="status-dot" style={{ background: c.color }} />
+                  </div>
+                  <div className="peer-info">
+                    <div className="peer-name-line">
+                      <span className="peer-name">{p.name}</span>
+                      {p.isCoordinator && <Crown size={12} color="#f0b232" />}
+                    </div>
+                    <div className="peer-sub">
+                      <span className="conn-badge" style={{ color: c.color }}>
+                        {c.label}
+                      </span>
+                      {p.rttMs !== null && <span>{p.rttMs} мс</span>}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Offline friends */}
+          {offlinePeers.length > 0 && (
+            <div>
+              <div className="section-header">
+                <span>Не в сети — {offlinePeers.length}</span>
+              </div>
+              {offlinePeers.map((p) => (
+                <div key={p.peerId} className="peer-row offline">
+                  <div className="avatar" style={{ background: p.color }}>
+                    {p.name.charAt(0).toUpperCase()}
+                    <span className="status-dot" style={{ background: "#80848e" }} />
+                  </div>
+                  <div className="peer-info">
+                    <div className="peer-name-line">
+                      <span className="peer-name">{p.name}</span>
+                    </div>
+                    <div className="peer-sub">Офлайн</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Active voice bar */}
+        {rtc.inVoice && (
+          <div className="voice-status-bar">
+            <div className="voice-status-top">
+              <span className="voice-status-label">
+                <span style={{ width: 8, height: 8, borderRadius: "50%", background: "var(--green)" }} />
+                В голосе {settings.inputMode === "ptt" ? `(${settings.pttKey})` : ""}
+              </span>
+              <button className="icon-btn danger" style={{ width: 26, height: 26 }} onClick={rtc.leaveVoice} title="Отключиться">
+                <PhoneOff size={14} />
+              </button>
+            </div>
+            <div className="voice-controls-row">
+              <button
+                className={`mini-ctrl-btn ${rtc.screenSharing ? "active-green" : ""}`}
+                onClick={rtc.toggleScreenShare}
+              >
+                {rtc.screenSharing ? <MonitorOff size={14} /> : <Monitor size={14} />}
+                {rtc.screenSharing ? "Стоп экран" : "Экран"}
+              </button>
+              <button
+                className="mini-ctrl-btn"
+                onClick={() => setStageVisible((v) => !v)}
+                disabled={streamSources.length === 0}
+              >
+                <Monitor size={14} />
+                Сцена ({streamSources.length})
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* User panel */}
+        <div className="user-panel">
+          <div className="user-panel-profile">
+            <div
+              className={`avatar ${rtc.localSpeaking ? "speaking" : ""}`}
+              style={{ background: profile?.color || "#5865F2" }}
+            >
+              {(profile?.name || "?").charAt(0).toUpperCase()}
+              <span className="status-dot" style={{ background: "var(--green)" }} />
+            </div>
+            <div className="user-panel-text">
+              <div className="user-panel-name">{profile?.name || "Гость"}</div>
+              <div className="user-panel-sub">
+                {rtc.muted ? "Микрофон выкл." : rtc.deafened ? "Звук выкл." : "В сети"}
+              </div>
+            </div>
+          </div>
+          <div className="user-panel-actions">
+            <button
+              className={`icon-btn ${rtc.muted ? "danger" : ""}`}
+              onClick={rtc.toggleMute}
+              title={rtc.muted ? "Включить микрофон" : "Выключить микрофон"}
+            >
+              {rtc.muted ? <MicOff size={17} /> : <Mic size={17} />}
+            </button>
+            <button
+              className={`icon-btn ${rtc.deafened ? "danger" : ""}`}
+              onClick={rtc.toggleDeafen}
+              title={rtc.deafened ? "Включить звук" : "Выключить звук"}
+            >
+              {rtc.deafened ? <HeadphoneOff size={17} /> : <Headphones size={17} />}
+            </button>
+            <button className="icon-btn" onClick={() => setSettingsOpen(true)} title="Настройки">
+              <Settings size={17} />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* MAIN AREA */}
+      <main className="main-area">
+        <header className="topbar">
+          <div className="topbar-left">
+            <Hash size={19} color="var(--text-muted)" />
+            <span className="topbar-title">общий-чат</span>
+            <span className="topbar-subtitle">
+              • {connectedPeers.length > 0 ? `${connectedPeers.length} друзей в сети` : "Ждём друзей (сообщения сохраняются локально)"}
+            </span>
+          </div>
+
+          <div className="topbar-right">
+            <div className="search-box">
+              <Search size={14} className="search-icon-left" />
+              <input
+                className="search-input"
+                placeholder="Поиск по чату..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {searchQuery && (
+                <button className="search-clear-btn" onClick={() => setSearchQuery("")}>
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+          </div>
+        </header>
+
+        {/* Auto-update banner */}
+        {updateCheck?.updateAvailable && !updateBannerDismissed && (
+          <div className="update-banner">
+            <div className="update-banner-left">
+              <Download size={16} color="#8b95ff" />
+              <span>
+                Доступно обновление <strong>v{updateCheck.latestVersion}</strong>{" "}
+                <span style={{ color: "var(--text-subtle)" }}>
+                  ({updateCheck.source === "p2p"
+                    ? `напрямую от ${updateCheck.sourcePeerName || "друга"}`
+                    : "с GitHub Releases"})
+                </span>
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {updateProgress !== null ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${updateProgress}%` }} />
+                  </div>
+                  <span style={{ fontSize: 12 }}>{Math.round(updateProgress)}%</span>
+                </div>
+              ) : (
+                <>
+                  <button
+                    className="btn btn-success"
+                    style={{ padding: "5px 12px", fontSize: 12.5 }}
+                    onClick={() => handleInstallUpdate(updateCheck)}
+                  >
+                    Обновить
+                  </button>
+                  <button className="icon-btn" style={{ width: 26, height: 26 }} onClick={() => setUpdateBannerDismissed(true)}>
+                    <X size={14} />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Screen share stage */}
+        {stageVisible && streamSources.length > 0 && (
+          <ScreenStage
+            streams={streamSources}
+            activeId={activeStageId}
+            showStats={settings.showStreamStats}
+            onSelect={setActiveStageId}
+            onClose={() => setStageVisible(false)}
+          />
+        )}
+
+        {/* Search results drawer */}
+        {searchQuery.trim() && (
+          <div className="search-results-drawer">
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginBottom: 4 }}>
+              Найдено: {searchResults.length}
+            </div>
+            {searchResults.length === 0 ? (
+              <div style={{ fontSize: 13, color: "var(--text-muted)", padding: "6px 0" }}>
+                Ничего не найдено по запросу «{searchQuery}»
+              </div>
+            ) : (
+              searchResults.map((res) => (
+                <div
+                  key={res.id}
+                  className="search-result-item"
+                  onClick={() => handleJumpToMessage(res.id)}
+                >
+                  <div style={{ display: "flex", gap: 8, fontSize: 12 }}>
+                    <strong style={{ color: res.authorColor }}>{res.authorName}</strong>
+                    <span style={{ color: "var(--text-muted)" }}>{formatTime(res.createdAt)}</span>
+                  </div>
+                  <div style={{ fontSize: 13, color: "var(--text-normal)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {res.content || "Файл / вложение"}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* Messages list */}
+        <div className="messages-scroll">
+          {messages.length === 0 ? (
+            <div className="empty-chat">
+              <div className="room-logo" style={{ width: 52, height: 52, margin: "0 auto" }}>
+                <Hash size={26} color="#fff" />
+              </div>
+              <h3>Добро пожаловать в «{room?.roomName || "MyDiscord"}»</h3>
+              <p>
+                Пишите сообщения, перетаскивайте файлы или вставляйте скриншоты через <strong>Ctrl+V</strong>.
+                <br />
+                Чтобы позвать друзей — нажмите иконку человечка с плюсом вверху слева.
+              </p>
+            </div>
+          ) : (
+            messages.map((msg, i) => {
+              const prev = i > 0 ? messages[i - 1] : undefined;
+              const grouped =
+                !!prev &&
+                prev.authorId === msg.authorId &&
+                msg.createdAt - prev.createdAt < 5 * 60 * 1000;
+              return (
+                <MessageItem
+                  key={msg.id}
+                  message={msg}
+                  grouped={grouped}
+                  compact={settings.compactMode}
+                  localPeerId={localPeerId}
+                  replyTarget={msg.replyToId ? msgById.get(msg.replyToId) : undefined}
+                  highlightQuery={searchQuery}
+                  isHighlighted={highlightedMsgId === msg.id}
+                  downloadProgress={fileProgress}
+                  onReply={(m) => {
+                    setReplyTo(m);
+                    composerRef.current?.focus();
+                  }}
+                  onJumpToMessage={handleJumpToMessage}
+                  onToggleReaction={handleToggleReaction}
+                  onDownloadAttachment={handleDownloadAttachment}
+                />
+              );
+            })
+          )}
+          <div ref={messagesEndRef} />
+        </div>
+
+        {/* Composer */}
+        <div className="composer-wrap">
+          {replyTo && (
+            <div className="reply-bar">
+              <span>
+                Ответ для <strong style={{ color: replyTo.authorColor }}>{replyTo.authorName}</strong>:{" "}
+                {(replyTo.content || "Вложение").slice(0, 60)}
+              </span>
+              <button className="icon-btn" style={{ width: 22, height: 22 }} onClick={() => setReplyTo(null)}>
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          {pendingFiles.length > 0 && (
+            <div className="pending-files" style={replyTo ? { borderRadius: 0 } : undefined}>
+              {pendingFiles.map((fp, idx) => {
+                const name = fp.split(/[\\/]/).pop() || fp;
+                return (
+                  <div key={`${fp}-${idx}`} className="pending-file-chip">
+                    <span title={fp}>{name}</span>
+                    <button
+                      onClick={() => setPendingFiles((prev) => prev.filter((_, i) => i !== idx))}
+                      style={{ color: "var(--text-muted)", display: "flex" }}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className={`composer-box ${replyTo || pendingFiles.length > 0 ? "has-top" : ""}`}>
+            <button className="icon-btn" onClick={handlePickFiles} title="Прикрепить файл">
+              <Paperclip size={18} />
+            </button>
+            <textarea
+              ref={composerRef}
+              className="composer-input"
+              rows={1}
+              placeholder="Написать сообщение... (Enter — отправить, Ctrl+V — скриншот)"
+              value={composerText}
+              onChange={(e) => setComposerText(e.target.value)}
+              onPaste={handlePaste}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSendMessage();
+                }
+              }}
+            />
+            <button className="composer-send-btn" onClick={handleSendMessage} title="Отправить">
+              <Send size={16} />
+            </button>
+          </div>
+        </div>
+      </main>
+
+      {/* Per-peer volume popover */}
+      {volumePopover && (
+        <div
+          className="volume-popover"
+          style={{
+            left: Math.min(window.innerWidth - 236, volumePopover.x),
+            top: Math.min(window.innerHeight - 140, volumePopover.y),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+            <strong style={{ fontSize: 13 }}>{volumePopover.peer.name}</strong>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              {Math.round((settings.peerVolumes[volumePopover.peer.peerId] ?? 1) * 100)}%
+            </span>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Volume2 size={15} color="var(--text-muted)" />
+            <input
+              type="range"
+              min={0}
+              max={2}
+              step={0.05}
+              value={settings.peerVolumes[volumePopover.peer.peerId] ?? 1}
+              onChange={(e) =>
+                handlePeerVolumeChange(volumePopover.peer.peerId, parseFloat(e.target.value))
+              }
+              style={{ flex: 1, accentColor: "#5865f2" }}
+            />
+          </div>
+          {rtc.inVoice && volumePopover.peer.inVoice && (
+            <button
+              className="btn btn-secondary"
+              style={{ width: "100%", marginTop: 10, padding: "5px 10px", fontSize: 12 }}
+              onClick={() => {
+                rtc.restartPeerIce(volumePopover.peer.peerId);
+                setVolumePopover(null);
+              }}
+            >
+              <RefreshCw size={12} /> Переподключить голос
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Invite / switch room modal */}
+      {inviteModalOpen && (
+        <div className="modal-backdrop" onClick={() => setInviteModalOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>Пригласить друзей</h2>
+              <button className="icon-btn" onClick={() => setInviteModalOpen(false)}>
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div className="field">
+                <label>Код вашей комнаты (отправьте друзьям)</label>
+                <textarea className="textarea" readOnly value={inviteCode || "Создание кода..."} />
+                <button className="btn btn-primary" onClick={handleCopyInvite}>
+                  {copiedInvite ? <Check size={15} /> : <Copy size={15} />}
+                  {copiedInvite ? "Скопировано!" : "Скопировать код"}
+                </button>
+              </div>
+              <div style={{ borderTop: "1px solid var(--border)", paddingTop: 14 }} className="field">
+                <label>Или войти в другую комнату по коду</label>
+                <textarea
+                  className="textarea"
+                  placeholder="MYDC1:..."
+                  value={joinOtherCode}
+                  onChange={(e) => setJoinOtherCode(e.target.value)}
+                />
+                <button
+                  className="btn btn-secondary"
+                  disabled={!joinOtherCode.trim()}
+                  onClick={async () => {
+                    if (!profile) return;
+                    try {
+                      await handleJoinRoom(profile.name, profile.color, joinOtherCode.trim());
+                      setJoinOtherCode("");
+                      setInviteModalOpen(false);
+                    } catch (e) {
+                      pushToast(String(e), "error");
+                    }
+                  }}
+                >
+                  Перейти в комнату
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Settings modal */}
+      {settingsOpen && profile && (
+        <SettingsModal
+          profile={profile}
+          settings={settings}
+          appVersion={appVersion}
+          localUpdate={localUpdate}
+          updateCheck={updateCheck}
+          checkingUpdate={checkingUpdate}
+          onSaveProfile={handleSaveProfile}
+          onSaveSettings={handleSaveSettings}
+          onCheckUpdates={() => handleCheckUpdates(false)}
+          onInstallUpdate={handleInstallUpdate}
+          onLocalUpdateChanged={setLocalUpdate}
+          onReconnectAll={async () => {
+            await invoke("reconnect_all_peers");
+            pushToast("Запущено переподключение ко всем друзьям", "info");
+          }}
+          onToast={pushToast}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {/* Toasts */}
+      <div className="toasts">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.kind}`}>
+            {t.text}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
