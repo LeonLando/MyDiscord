@@ -65,7 +65,7 @@ $localMeta | Set-Content -Path "$localUpdates\local-update.json" -Encoding UTF8
 Write-Host ""
 Write-Host "Готово! MyDiscord v$ver собран." -ForegroundColor Green
 Write-Host "1) Для P2P-раздачи друзьям: уже скопировано в $localUpdates" -ForegroundColor Green
-Write-Host "2) Для GitHub Releases (резерв): загрузите файлы из $outDir в релиз v$ver:" -ForegroundColor Yellow
+Write-Host "2) Для GitHub Releases (резерв): загрузите файлы из $outDir в релиз v${ver}:" -ForegroundColor Yellow
 Write-Host "   - $($exe.Name)"
 Write-Host "   - $($exe.Name).sha256"
 Write-Host "   - latest-meta.json"

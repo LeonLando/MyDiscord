@@ -52,6 +52,8 @@ export interface AppSettings {
   turnServer: IceServerSetting | null;
   autoReconnect: boolean;
 
+  requireApproval: boolean;
+
   autoCheckUpdates: boolean;
   updatePriority: "p2p_first" | "github_only" | "p2p_only" | string;
   githubRepo: string;
@@ -156,6 +158,19 @@ export interface UpdateCheckResult {
   fallbackReason: string | null;
 }
 
+export interface PendingPeerRequest {
+  peerId: string;
+  name: string;
+  color: string;
+  requestedAt: number;
+}
+
+export interface BlockedPeer {
+  peerId: string;
+  name: string;
+  blockedAt: number;
+}
+
 export interface BootstrapState {
   appVersion: string;
   profile: UserProfile | null;
@@ -167,6 +182,8 @@ export interface BootstrapState {
   messages: ChatMessage[];
   peers: PeerStatus[];
   coordinatorPeerId: string | null;
+  pendingRequests: PendingPeerRequest[];
+  blockedPeers: BlockedPeer[];
 }
 
 export interface ToastNotice {

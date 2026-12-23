@@ -4,10 +4,12 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Bell,
   Download,
+  KeyRound,
   Mic,
   Monitor,
   Network,
   RefreshCw,
+  Shield,
   Upload,
   User,
   X,
@@ -17,13 +19,15 @@ import {
   connectionLabel,
   formatFileSize,
   type AppSettings,
+  type BlockedPeer,
   type LocalUpdateArtifact,
   type NetworkDiagnostics,
+  type PendingPeerRequest,
   type UpdateCheckResult,
   type UserProfile,
 } from "../types";
 
-type TabId = "profile" | "audio" | "video" | "network" | "updates" | "ui";
+type TabId = "profile" | "audio" | "video" | "network" | "security" | "updates" | "ui";
 
 interface SettingsModalProps {
   profile: UserProfile;
@@ -32,12 +36,17 @@ interface SettingsModalProps {
   localUpdate: LocalUpdateArtifact | null;
   updateCheck: UpdateCheckResult | null;
   checkingUpdate: boolean;
+  pendingRequests: PendingPeerRequest[];
+  blockedPeers: BlockedPeer[];
   onSaveProfile: (name: string, color: string) => Promise<void>;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onInstallUpdate: (info: UpdateCheckResult) => Promise<void>;
   onLocalUpdateChanged: (art: LocalUpdateArtifact) => void;
   onReconnectAll: () => Promise<void>;
+  onResolvePending: (peerId: string, action: "approve" | "reject" | "block") => Promise<void>;
+  onUnblockPeer: (peerId: string) => Promise<void>;
+  onRotateRoomSecret: () => Promise<void>;
   onToast: (text: string, kind?: "info" | "success" | "warn" | "error") => void;
   onClose: () => void;
 }
@@ -49,12 +58,17 @@ export function SettingsModal({
   localUpdate,
   updateCheck,
   checkingUpdate,
+  pendingRequests,
+  blockedPeers,
   onSaveProfile,
   onSaveSettings,
   onCheckUpdates,
   onInstallUpdate,
   onLocalUpdateChanged,
   onReconnectAll,
+  onResolvePending,
+  onUnblockPeer,
+  onRotateRoomSecret,
   onToast,
   onClose,
 }: SettingsModalProps) {
@@ -69,6 +83,8 @@ export function SettingsModal({
 
   const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
   const [speakers, setSpeakers] = useState<MediaDeviceInfo[]>([]);
+  const [audioPermError, setAudioPermError] = useState("");
+  const [loadingDevices, setLoadingDevices] = useState(false);
   const [testingMic, setTestingMic] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [bindingKey, setBindingKey] = useState(false);
@@ -78,14 +94,57 @@ export function SettingsModal({
   const [seedNotes, setSeedNotes] = useState("");
   const micTestRef = useRef<{ stream: MediaStream; ctx: AudioContext; raf: number } | null>(null);
 
+  const loadAudioDevices = async (requestPermission = false) => {
+    if (!navigator.mediaDevices?.enumerateDevices) {
+      setAudioPermError("WebView2 не предоставил доступ к списку аудиоустройств.");
+      return;
+    }
+    setLoadingDevices(true);
+    setAudioPermError("");
+    try {
+      let list = await navigator.mediaDevices.enumerateDevices();
+      const hasLabels = list.some((d) => (d.kind === "audioinput" || d.kind === "audiooutput") && d.label.trim().length > 0);
+      if (!hasLabels && requestPermission) {
+        // WebView2/Chromium hides real device names & IDs until microphone permission is granted once
+        try {
+          const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          tempStream.getTracks().forEach((t) => t.stop());
+          list = await navigator.mediaDevices.enumerateDevices();
+        } catch (err) {
+          setAudioPermError(
+            "Чтобы увидеть названия микрофонов и наушников, разрешите доступ к микрофону для MyDiscord (Параметры Windows → Конфиденциальность → Микрофон)."
+          );
+        }
+      }
+      const dedupe = (items: MediaDeviceInfo[]) => {
+        const seen = new Set<string>();
+        return items.filter((d) => {
+          if (!d.deviceId || d.deviceId === "default" || d.deviceId === "communications") {
+            return false;
+          }
+          if (seen.has(d.deviceId)) return false;
+          seen.add(d.deviceId);
+          return true;
+        });
+      };
+      setMics(dedupe(list.filter((d) => d.kind === "audioinput")));
+      setSpeakers(dedupe(list.filter((d) => d.kind === "audiooutput")));
+    } catch {
+      setAudioPermError("Не удалось прочитать список аудиоустройств.");
+    } finally {
+      setLoadingDevices(false);
+    }
+  };
+
   useEffect(() => {
-    navigator.mediaDevices
-      ?.enumerateDevices()
-      .then((list) => {
-        setMics(list.filter((d) => d.kind === "audioinput"));
-        setSpeakers(list.filter((d) => d.kind === "audiooutput"));
-      })
-      .catch(() => {});
+    loadAudioDevices(true);
+    const onChange = () => {
+      loadAudioDevices(false);
+    };
+    navigator.mediaDevices?.addEventListener?.("devicechange", onChange);
+    return () => {
+      navigator.mediaDevices?.removeEventListener?.("devicechange", onChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -169,6 +228,7 @@ export function SettingsModal({
       micTestRef.current = { stream, ctx, raf: 0 };
       micTestRef.current.raf = requestAnimationFrame(loop);
       setTestingMic(true);
+      loadAudioDevices(false);
     } catch (e) {
       onToast(`Не удалось открыть микрофон: ${String(e)}`, "error");
     }
@@ -265,6 +325,14 @@ export function SettingsModal({
             <button className={`settings-nav-btn ${tab === "network" ? "active" : ""}`} onClick={() => setTab("network")}>
               <Network size={16} /> Сеть и связь
             </button>
+            <button className={`settings-nav-btn ${tab === "security" ? "active" : ""}`} onClick={() => setTab("security")}>
+              <Shield size={16} /> Безопасность
+              {pendingRequests.length > 0 && (
+                <span style={{ marginLeft: "auto", background: "var(--red)", color: "#fff", borderRadius: 99, padding: "0 6px", fontSize: 11, fontWeight: 700 }}>
+                  {pendingRequests.length}
+                </span>
+              )}
+            </button>
             <button className={`settings-nav-btn ${tab === "updates" ? "active" : ""}`} onClick={() => setTab("updates")}>
               <Download size={16} /> Обновления
             </button>
@@ -305,7 +373,24 @@ export function SettingsModal({
 
             {tab === "audio" && (
               <>
-                <h3 className="settings-section-title">Голос и аудиоустройства</h3>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <h3 className="settings-section-title" style={{ margin: 0 }}>Голос и аудиоустройства</h3>
+                  <button
+                    className="btn btn-secondary"
+                    style={{ padding: "5px 10px", fontSize: 12 }}
+                    onClick={() => loadAudioDevices(true)}
+                    disabled={loadingDevices}
+                  >
+                    <RefreshCw size={13} /> {loadingDevices ? "Загрузка..." : "Обновить устройства"}
+                  </button>
+                </div>
+
+                {audioPermError && (
+                  <div className="info-box" style={{ borderColor: "var(--yellow)", color: "#f9d678" }}>
+                    {audioPermError}
+                  </div>
+                )}
+
                 <div className="field">
                   <label>Микрофон</label>
                   <select
@@ -315,7 +400,7 @@ export function SettingsModal({
                   >
                     <option value="">По умолчанию (как в Windows)</option>
                     {mics.map((m, i) => (
-                      <option key={m.deviceId || i} value={m.deviceId}>
+                      <option key={m.deviceId} value={m.deviceId}>
                         {m.label || `Микрофон ${i + 1}`}
                       </option>
                     ))}
@@ -331,11 +416,16 @@ export function SettingsModal({
                   >
                     <option value="">По умолчанию (как в Windows)</option>
                     {speakers.map((s, i) => (
-                      <option key={s.deviceId || i} value={s.deviceId}>
+                      <option key={s.deviceId} value={s.deviceId}>
                         {s.label || `Выход ${i + 1}`}
                       </option>
                     ))}
                   </select>
+                  {speakers.length === 0 && !audioPermError && (
+                    <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      Нажмите «Обновить устройства» или «Проверить», чтобы WebView2 показал список наушников и колонок.
+                    </span>
+                  )}
                 </div>
 
                 <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -581,6 +671,88 @@ export function SettingsModal({
                     <input className="input" placeholder="Логин" value={turnUser} onChange={(e) => setTurnUser(e.target.value)} />
                     <input className="input" placeholder="Пароль" type="password" value={turnPass} onChange={(e) => setTurnPass(e.target.value)} />
                   </div>
+                </div>
+              </>
+            )}
+
+            {tab === "security" && (
+              <>
+                <h3 className="settings-section-title">Безопасность и защита от чужих</h3>
+                <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <strong style={{ color: "var(--green)" }}>Что защищает вас от случайных людей с GitHub:</strong>
+                  <span>• У каждой комнаты свой скрытый сетевой ключ — чужое приложение MyDiscord даже не сможет начать разговор с вашим ПК.</span>
+                  <span>• Файлы и P2P-обновления отдаются <strong>только</strong> подтверждённым участникам вашей комнаты.</span>
+                  <span>• Никакие коды приглашения и ключи не хранятся на GitHub — они есть только у вас и ваших друзей.</span>
+                </div>
+
+                <Toggle
+                  title="Подтверждать новых друзей вручную"
+                  desc="Даже если код приглашения случайно утечёт, новый человек не попадёт в комнату без вашего нажатия «Принять» (уже знакомые друзья входят сразу)"
+                  checked={draft.requireApproval}
+                  onChange={(v) => setDraft({ ...draft, requireApproval: v })}
+                />
+
+                {pendingRequests.length > 0 && (
+                  <div className="info-box" style={{ borderColor: "var(--yellow)", display: "flex", flexDirection: "column", gap: 8 }}>
+                    <strong>Ожидают подтверждения ({pendingRequests.length})</strong>
+                    {pendingRequests.map((req) => (
+                      <div key={req.peerId} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <div className="avatar sm" style={{ background: req.color }}>
+                            {req.name.charAt(0).toUpperCase()}
+                          </div>
+                          <div>
+                            <div style={{ fontWeight: 600 }}>{req.name}</div>
+                            <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                              {req.peerId.slice(0, 16)}...
+                            </div>
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button className="btn btn-success" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => onResolvePending(req.peerId, "approve")}>
+                            Принять
+                          </button>
+                          <button className="btn btn-secondary" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => onResolvePending(req.peerId, "reject")}>
+                            Отклонить
+                          </button>
+                          <button className="btn btn-danger" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => onResolvePending(req.peerId, "block")}>
+                            Бан
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <strong>Сбросить код приглашения (если код утёк)</strong>
+                  <span>Создаёт новый секретный ключ комнаты. Старые коды перестанут работать мгновенно — нужно будет отправить друзьям новый код.</span>
+                  <button
+                    className="btn btn-secondary"
+                    onClick={onRotateRoomSecret}
+                    style={{ alignSelf: "flex-start" }}
+                  >
+                    <KeyRound size={14} /> Перевыпустить код комнаты
+                  </button>
+                </div>
+
+                <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <strong>Чёрный список ({blockedPeers.length})</strong>
+                  {blockedPeers.length === 0 ? (
+                    <span style={{ color: "var(--text-muted)" }}>Заблокированных пользователей нет.</span>
+                  ) : (
+                    blockedPeers.map((b) => (
+                      <div key={b.peerId} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <div>
+                          <div style={{ fontWeight: 600 }}>{b.name}</div>
+                          <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>{b.peerId.slice(0, 18)}...</div>
+                        </div>
+                        <button className="btn btn-secondary" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => onUnblockPeer(b.peerId)}>
+                          Разблокировать
+                        </button>
+                      </div>
+                    ))
+                  )}
                 </div>
               </>
             )}

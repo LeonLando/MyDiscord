@@ -1,5 +1,5 @@
 use crate::models::{
-    AppSettings, NetworkDiagnostics, PeerEndpointInfo, PeerStatus,
+    AppSettings, NetworkDiagnostics, PeerEndpointInfo, PeerStatus, PendingPeerRequest,
     RoomConfig, StreamRequest, StreamResponseHeader, UpdateOffer, UserProfile, WireMessage,
     APP_VERSION,
 };
@@ -23,9 +23,44 @@ use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 
-pub const ALPN_CHAT: &[u8] = b"mydiscord/chat/1";
-pub const ALPN_STREAM: &[u8] = b"mydiscord/stream/1";
 const INVITE_PREFIX: &str = "MYDC1:";
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn derive_room_alpns(room: Option<&RoomConfig>) -> (Vec<u8>, Vec<u8>) {
+    let hash_hex = match room {
+        Some(r) => {
+            let mut hasher = Sha256::new();
+            hasher.update(b"mydiscord-alpn-v2:");
+            hasher.update(r.room_id.as_bytes());
+            hasher.update(b":");
+            hasher.update(r.secret.as_bytes());
+            hex::encode(hasher.finalize())
+        }
+        None => {
+            // Throwaway private ALPN while not inside any room — zero stranger handshakes
+            let mut rnd = [0u8; 16];
+            rand::fill(&mut rnd);
+            hex::encode(rnd)
+        }
+    };
+    let tag = &hash_hex[..24];
+    (
+        format!("mydc-c-{tag}").into_bytes(),
+        format!("mydc-s-{tag}").into_bytes(),
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,15 +224,30 @@ pub struct LocalVoiceState {
     pub screen_sharing: AtomicBool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalDecision {
+    Approve,
+    Reject,
+    Block,
+}
+
+struct PendingEntry {
+    info: PendingPeerRequest,
+    tx: tokio::sync::oneshot::Sender<ApprovalDecision>,
+}
+
 pub struct P2PNode {
     pub endpoint: Endpoint,
     pub local_peer_id: String,
+    pub alpn_chat: Vec<u8>,
+    pub alpn_stream: Vec<u8>,
     pub storage: Arc<Storage>,
     app: AppHandle,
     joined_at: AtomicI64,
     ping_nonce: AtomicU64,
     voice: Arc<LocalVoiceState>,
     active_peers: Arc<RwLock<HashMap<String, ActivePeer>>>,
+    pending_requests: Arc<RwLock<HashMap<String, PendingEntry>>>,
     lan_discovery_active: AtomicBool,
     shutdown_flag: AtomicBool,
     preferred_coordinator: Arc<RwLock<Option<String>>>,
@@ -211,10 +261,12 @@ impl P2PNode {
     ) -> Result<Arc<Self>> {
         let secret_bytes = storage.load_or_create_secret_key()?;
         let secret_key = SecretKey::from_bytes(&secret_bytes);
+        let room = storage.get_room().ok().flatten();
+        let (alpn_chat, alpn_stream) = derive_room_alpns(room.as_ref());
 
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
-            .alpns(vec![ALPN_CHAT.to_vec(), ALPN_STREAM.to_vec()]);
+            .alpns(vec![alpn_chat.clone(), alpn_stream.clone()]);
 
         // Custom relay (e.g., user's own cheap Russian VPS iroh-relay)
         let custom_relay = settings.custom_relay_url.trim();
@@ -250,6 +302,8 @@ impl P2PNode {
         let node = Arc::new(Self {
             endpoint,
             local_peer_id,
+            alpn_chat,
+            alpn_stream,
             storage,
             app,
             joined_at: AtomicI64::new(chrono::Utc::now().timestamp_millis()),
@@ -261,6 +315,7 @@ impl P2PNode {
                 screen_sharing: AtomicBool::new(false),
             }),
             active_peers: Arc::new(RwLock::new(HashMap::new())),
+            pending_requests: Arc::new(RwLock::new(HashMap::new())),
             lan_discovery_active: AtomicBool::new(lan_ok),
             shutdown_flag: AtomicBool::new(false),
             preferred_coordinator: Arc::new(RwLock::new(None)),
@@ -335,17 +390,24 @@ impl P2PNode {
                     Err(_) => return,
                 };
                 let alpn = conn.alpn();
-                if alpn == ALPN_CHAT {
+                let remote_str = conn.remote_id().to_string();
+                if this.storage.is_peer_blocked(&remote_str) {
+                    conn.close(0u32.into(), b"blocked");
+                    return;
+                }
+                if alpn == this.alpn_chat.as_slice() {
                     let _ = this.handle_chat_connection(conn, false).await;
-                } else if alpn == ALPN_STREAM {
+                } else if alpn == this.alpn_stream.as_slice() {
                     let _ = this.handle_stream_connection(conn).await;
+                } else {
+                    conn.close(0u32.into(), b"forbidden");
                 }
             });
         }
     }
 
     pub async fn connect_to_peer(self: Arc<Self>, info: PeerEndpointInfo) -> Result<()> {
-        if info.peer_id == self.local_peer_id {
+        if info.peer_id == self.local_peer_id || self.storage.is_peer_blocked(&info.peer_id) {
             return Ok(());
         }
         if self.active_peers.read().await.contains_key(&info.peer_id) {
@@ -354,7 +416,7 @@ impl P2PNode {
         let addr = build_endpoint_addr(&info)?;
         let conn = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            self.endpoint.connect(addr, ALPN_CHAT),
+            self.endpoint.connect(addr, &self.alpn_chat),
         )
         .await
         .context("Таймаут подключения к другу")??;
@@ -415,6 +477,7 @@ impl P2PNode {
                     for cand in candidates {
                         if cand.peer_id == self.local_peer_id
                             || active_ids.contains(&cand.peer_id)
+                            || self.storage.is_peer_blocked(&cand.peer_id)
                         {
                             continue;
                         }
@@ -531,10 +594,15 @@ impl P2PNode {
                         relay_url,
                         direct_addrs,
                     } => {
-                        if room_id != room.room_id || room_secret != room.secret {
+                        let authenticated_peer_id = conn.remote_id().to_string();
+                        if !ct_eq(&room_id, &room.room_id)
+                            || !ct_eq(&room_secret, &room.secret)
+                            || !ct_eq(&peer_id, &authenticated_peer_id)
+                            || self.storage.is_peer_blocked(&authenticated_peer_id)
+                        {
                             let deny = WireMessage::HelloAck {
                                 ok: false,
-                                reason: Some("Неверный код комнаты".to_string()),
+                                reason: Some("Доступ запрещён".to_string()),
                                 peer_id: self.local_peer_id.clone(),
                                 name: profile.name.clone(),
                                 color: profile.color.clone(),
@@ -550,7 +618,92 @@ impl P2PNode {
                                 known_peers: vec![],
                             };
                             let _ = write_frame(&mut send, &serde_json::to_vec(&deny)?).await;
-                            return Err(anyhow!("Room mismatch"));
+                            return Err(anyhow!("Room mismatch or blocked"));
+                        }
+
+                        // Manual approval gate for brand-new unknown peers
+                        let settings = self.storage.get_settings().unwrap_or_default();
+                        let already_trusted = self.storage.has_known_peer(&authenticated_peer_id);
+                        if settings.require_approval && !already_trusted {
+                            let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+                            let req_info = PendingPeerRequest {
+                                peer_id: authenticated_peer_id.clone(),
+                                name: name.clone(),
+                                color: color.clone(),
+                                requested_at: chrono::Utc::now().timestamp_millis(),
+                            };
+                            {
+                                let mut pending = self.pending_requests.write().await;
+                                pending.insert(
+                                    authenticated_peer_id.clone(),
+                                    PendingEntry {
+                                        info: req_info,
+                                        tx: decision_tx,
+                                    },
+                                );
+                            }
+                            self.emit_pending_requests().await;
+
+                            let decision = tokio::time::timeout(
+                                std::time::Duration::from_secs(120),
+                                decision_rx,
+                            )
+                            .await;
+
+                            {
+                                let mut pending = self.pending_requests.write().await;
+                                pending.remove(&authenticated_peer_id);
+                            }
+                            self.emit_pending_requests().await;
+
+                            match decision {
+                                Ok(Ok(ApprovalDecision::Approve)) => {
+                                    // proceed and save as trusted known peer below
+                                }
+                                Ok(Ok(ApprovalDecision::Block)) => {
+                                    let _ = self.storage.block_peer(&authenticated_peer_id, &name);
+                                    let deny = WireMessage::HelloAck {
+                                        ok: false,
+                                        reason: Some("Вы заблокированы".to_string()),
+                                        peer_id: self.local_peer_id.clone(),
+                                        name: profile.name.clone(),
+                                        color: profile.color.clone(),
+                                        joined_at: self.joined_at.load(Ordering::Relaxed),
+                                        app_version: APP_VERSION.to_string(),
+                                        update_offer: None,
+                                        in_voice: false,
+                                        muted: false,
+                                        deafened: false,
+                                        screen_sharing: false,
+                                        relay_url: None,
+                                        direct_addrs: vec![],
+                                        known_peers: vec![],
+                                    };
+                                    let _ = write_frame(&mut send, &serde_json::to_vec(&deny)?).await;
+                                    return Err(anyhow!("Peer blocked by user"));
+                                }
+                                _ => {
+                                    let deny = WireMessage::HelloAck {
+                                        ok: false,
+                                        reason: Some("Владелец комнаты отклонил запрос или не ответил".to_string()),
+                                        peer_id: self.local_peer_id.clone(),
+                                        name: profile.name.clone(),
+                                        color: profile.color.clone(),
+                                        joined_at: self.joined_at.load(Ordering::Relaxed),
+                                        app_version: APP_VERSION.to_string(),
+                                        update_offer: None,
+                                        in_voice: false,
+                                        muted: false,
+                                        deafened: false,
+                                        screen_sharing: false,
+                                        relay_url: None,
+                                        direct_addrs: vec![],
+                                        known_peers: vec![],
+                                    };
+                                    let _ = write_frame(&mut send, &serde_json::to_vec(&deny)?).await;
+                                    return Err(anyhow!("Peer rejected or timed out"));
+                                }
+                            }
                         }
 
                         let mut share_list = self.storage.list_known_peers().unwrap_or_default();
@@ -851,11 +1004,52 @@ impl P2PNode {
 
     async fn merge_discovered_peers(&self, list: Vec<PeerEndpointInfo>) {
         for p in list {
-            if p.peer_id == self.local_peer_id {
+            if p.peer_id == self.local_peer_id || self.storage.is_peer_blocked(&p.peer_id) {
                 continue;
             }
             let _ = self.storage.upsert_known_peer(&p);
         }
+    }
+
+    pub async fn list_pending_requests(&self) -> Vec<PendingPeerRequest> {
+        let map = self.pending_requests.read().await;
+        map.values().map(|e| e.info.clone()).collect()
+    }
+
+    pub async fn emit_pending_requests(&self) {
+        let list = self.list_pending_requests().await;
+        let _ = self.app.emit("pending-requests-updated", &list);
+    }
+
+    pub async fn resolve_pending_request(&self, peer_id: &str, action: &str) -> bool {
+        let entry = {
+            let mut map = self.pending_requests.write().await;
+            map.remove(peer_id)
+        };
+        if let Some(e) = entry {
+            let decision = match action {
+                "approve" => ApprovalDecision::Approve,
+                "block" => ApprovalDecision::Block,
+                _ => ApprovalDecision::Reject,
+            };
+            let _ = e.tx.send(decision);
+            self.emit_pending_requests().await;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn block_and_disconnect_peer(&self, peer_id: &str, name: &str) {
+        let _ = self.storage.block_peer(peer_id, name);
+        let removed = {
+            let mut peers = self.active_peers.write().await;
+            peers.remove(peer_id)
+        };
+        if let Some(ap) = removed {
+            ap.conn.close(0u32.into(), b"blocked");
+        }
+        self.emit_peers_snapshot().await;
     }
 
     async fn broadcast_peer_list(&self) -> Result<()> {
@@ -1049,6 +1243,13 @@ impl P2PNode {
 
     // ---- Stream server (files + P2P updates) ----
     async fn handle_stream_connection(self: Arc<Self>, conn: Connection) -> Result<()> {
+        let remote_id = conn.remote_id().to_string();
+        if self.storage.is_peer_blocked(&remote_id)
+            || !self.active_peers.read().await.contains_key(&remote_id)
+        {
+            conn.close(0u32.into(), b"unauthorized");
+            return Ok(());
+        }
         let room = self
             .storage
             .get_room()?
@@ -1063,7 +1264,7 @@ impl P2PNode {
                 attachment_id,
                 ..
             } => {
-                if room_secret != room.secret {
+                if !ct_eq(&room_secret, &room.secret) {
                     let hdr = StreamResponseHeader {
                         ok: false,
                         error: Some("Доступ запрещён".to_string()),
@@ -1120,7 +1321,7 @@ impl P2PNode {
                 version,
                 ..
             } => {
-                if room_secret != room.secret {
+                if !ct_eq(&room_secret, &room.secret) {
                     let hdr = StreamResponseHeader {
                         ok: false,
                         error: Some("Доступ запрещён".to_string()),
@@ -1310,7 +1511,7 @@ impl P2PNode {
         progress_event: &str,
         item_id: &str,
     ) -> Result<String> {
-        let conn = self.endpoint.connect(addr, ALPN_STREAM).await?;
+        let conn = self.endpoint.connect(addr, &self.alpn_stream).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         write_frame(&mut send, &serde_json::to_vec(&req)?).await?;
         send.finish()?;

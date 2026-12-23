@@ -32,6 +32,18 @@ async fn ensure_node(state: &AppState, app: &AppHandle) -> Result<Arc<P2PNode>, 
     Ok(node)
 }
 
+async fn restart_node(state: &AppState, app: &AppHandle) -> Result<Arc<P2PNode>, String> {
+    if let Some(old) = state.node.write().await.take() {
+        old.shutdown().await;
+    }
+    let settings = state.storage.get_settings().unwrap_or_default();
+    let node = P2PNode::start(state.storage.clone(), app.clone(), &settings)
+        .await
+        .map_err(|e| e.to_string())?;
+    *state.node.write().await = Some(node.clone());
+    Ok(node)
+}
+
 #[tauri::command]
 async fn get_bootstrap_state(
     state: State<'_, Arc<AppState>>,
@@ -63,6 +75,8 @@ async fn get_bootstrap_state(
     };
 
     let (peers, coord) = node.build_peers_snapshot().await;
+    let pending_requests = node.list_pending_requests().await;
+    let blocked_peers = state.storage.list_blocked_peers().unwrap_or_default();
 
     Ok(BootstrapState {
         app_version: APP_VERSION.to_string(),
@@ -75,6 +89,8 @@ async fn get_bootstrap_state(
         messages,
         peers,
         coordinator_peer_id: coord,
+        pending_requests,
+        blocked_peers,
     })
 }
 
@@ -146,10 +162,18 @@ async fn create_room(
     };
     let _ = state.storage.clear_known_peers();
     state.storage.save_room(&room).map_err(|e| e.to_string())?;
-    let invite = encode_invite(&room, Some(node.self_endpoint_info(&profile)), &[])
+    // Restart endpoint so it binds the new private room-derived ALPN
+    let node = restart_node(&state, &app).await?;
+    let mut updated_room = room;
+    updated_room.bootstrap_peers = vec![node.self_endpoint_info(&profile)];
+    state
+        .storage
+        .save_room(&updated_room)
+        .map_err(|e| e.to_string())?;
+    let invite = encode_invite(&updated_room, Some(node.self_endpoint_info(&profile)), &[])
         .map_err(|e| e.to_string())?;
     node.emit_peers_snapshot().await;
-    Ok(serde_json::json!({ "room": room, "inviteCode": invite }))
+    Ok(serde_json::json!({ "room": updated_room, "inviteCode": invite }))
 }
 
 #[tauri::command]
@@ -179,7 +203,8 @@ async fn join_room_by_invite(
         let _ = state.storage.upsert_known_peer(p);
     }
 
-    let node = ensure_node(&state, &app).await?;
+    // Restart endpoint with this room's private derived ALPN
+    let node = restart_node(&state, &app).await?;
     for bp in room.bootstrap_peers.clone() {
         let n = node.clone();
         tokio::spawn(async move {
@@ -724,6 +749,86 @@ async fn register_local_update_installer(
 }
 
 #[tauri::command]
+async fn resolve_pending_peer(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    peer_id: String,
+    action: String,
+) -> Result<bool, String> {
+    let node = ensure_node(&state, &app).await?;
+    Ok(node.resolve_pending_request(&peer_id, &action).await)
+}
+
+#[tauri::command]
+async fn block_peer(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    peer_id: String,
+    name: String,
+) -> Result<Vec<models::BlockedPeer>, String> {
+    let node = ensure_node(&state, &app).await?;
+    node.block_and_disconnect_peer(&peer_id, &name).await;
+    let list = state.storage.list_blocked_peers().unwrap_or_default();
+    let _ = app.emit("blocked-peers-updated", &list);
+    Ok(list)
+}
+
+#[tauri::command]
+async fn unblock_peer(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    peer_id: String,
+) -> Result<Vec<models::BlockedPeer>, String> {
+    state
+        .storage
+        .unblock_peer(&peer_id)
+        .map_err(|e| e.to_string())?;
+    let list = state.storage.list_blocked_peers().unwrap_or_default();
+    let _ = app.emit("blocked-peers-updated", &list);
+    Ok(list)
+}
+
+#[tauri::command]
+async fn list_blocked_peers(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<models::BlockedPeer>, String> {
+    state
+        .storage
+        .list_blocked_peers()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn rotate_room_secret(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    let mut room = state
+        .storage
+        .get_room()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Комната не создана".to_string())?;
+    let profile = state
+        .storage
+        .get_profile()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Профиль не создан".to_string())?;
+
+    let mut secret_bytes = [0u8; 24];
+    rand::fill(&mut secret_bytes);
+    room.secret = hex::encode(secret_bytes);
+    state.storage.save_room(&room).map_err(|e| e.to_string())?;
+
+    // Restart endpoint so old ALPN & old invite codes immediately stop working
+    let node = restart_node(&state, &app).await?;
+    let known = state.storage.list_known_peers().unwrap_or_default();
+    let invite = encode_invite(&room, Some(node.self_endpoint_info(&profile)), &known)
+        .map_err(|e| e.to_string())?;
+    node.emit_peers_snapshot().await;
+    Ok(serde_json::json!({ "room": room, "inviteCode": invite }))
+}
+
+#[tauri::command]
 async fn reveal_in_folder(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -781,6 +886,11 @@ pub fn run() {
             check_for_updates,
             download_and_install_update,
             register_local_update_installer,
+            resolve_pending_peer,
+            block_peer,
+            unblock_peer,
+            list_blocked_peers,
+            rotate_room_secret,
             reveal_in_folder,
             open_file_default,
         ])

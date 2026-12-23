@@ -43,7 +43,7 @@ pub struct IceServerSetting {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
     // Audio
     pub mic_device_id: String,
@@ -69,6 +69,9 @@ pub struct AppSettings {
     pub stun_servers: Vec<String>,
     pub turn_server: Option<IceServerSetting>,
     pub auto_reconnect: bool,
+
+    // Security & Access Control
+    pub require_approval: bool,
 
     // Updates
     pub auto_check_updates: bool,
@@ -112,6 +115,8 @@ impl Default for AppSettings {
             ],
             turn_server: None,
             auto_reconnect: true,
+
+            require_approval: true,
 
             auto_check_updates: true,
             update_priority: "p2p_first".to_string(),
@@ -235,6 +240,23 @@ pub struct UpdateCheckResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PendingPeerRequest {
+    pub peer_id: String,
+    pub name: String,
+    pub color: String,
+    pub requested_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedPeer {
+    pub peer_id: String,
+    pub name: String,
+    pub blocked_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BootstrapState {
     pub app_version: String,
     pub profile: Option<UserProfile>,
@@ -246,6 +268,8 @@ pub struct BootstrapState {
     pub messages: Vec<ChatMessage>,
     pub peers: Vec<PeerStatus>,
     pub coordinator_peer_id: Option<String>,
+    pub pending_requests: Vec<PendingPeerRequest>,
+    pub blocked_peers: Vec<BlockedPeer>,
 }
 
 // ==========================================

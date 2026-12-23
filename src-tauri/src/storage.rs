@@ -1,6 +1,6 @@
 use crate::models::{
-    AppSettings, AttachmentInfo, ChatMessage, PeerEndpointInfo, ReactionInfo, RoomConfig,
-    UserProfile,
+    AppSettings, AttachmentInfo, BlockedPeer, ChatMessage, PeerEndpointInfo, ReactionInfo,
+    RoomConfig, UserProfile,
 };
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
@@ -91,6 +91,12 @@ impl Storage {
                 updated_at INTEGER NOT NULL,
                 removed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(message_id, emoji, author_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS blocked_peers (
+                peer_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                blocked_at INTEGER NOT NULL
             );
             "#,
         )?;
@@ -226,6 +232,61 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM known_peers", [])?;
         Ok(())
+    }
+
+    pub fn has_known_peer(&self, peer_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare("SELECT 1 FROM known_peers WHERE peer_id = ?1 LIMIT 1") {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        stmt.exists(params![peer_id]).unwrap_or(false)
+    }
+
+    // ---- Blocked peers ----
+    pub fn block_peer(&self, peer_id: &str, name: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO blocked_peers(peer_id, name, blocked_at)
+            VALUES(?1, ?2, ?3)
+            ON CONFLICT(peer_id) DO UPDATE SET name = excluded.name, blocked_at = excluded.blocked_at
+            "#,
+            params![peer_id, name, now],
+        )?;
+        conn.execute("DELETE FROM known_peers WHERE peer_id = ?1", params![peer_id])?;
+        Ok(())
+    }
+
+    pub fn unblock_peer(&self, peer_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM blocked_peers WHERE peer_id = ?1", params![peer_id])?;
+        Ok(())
+    }
+
+    pub fn is_peer_blocked(&self, peer_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare("SELECT 1 FROM blocked_peers WHERE peer_id = ?1 LIMIT 1") {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        stmt.exists(params![peer_id]).unwrap_or(false)
+    }
+
+    pub fn list_blocked_peers(&self) -> Result<Vec<BlockedPeer>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT peer_id, name, blocked_at FROM blocked_peers ORDER BY blocked_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(BlockedPeer {
+                peer_id: row.get(0)?,
+                name: row.get(1)?,
+                blocked_at: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     // ---- Messages & Attachments ----

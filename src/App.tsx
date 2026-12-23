@@ -23,6 +23,7 @@ import {
   Search,
   Send,
   Settings,
+  ShieldAlert,
   UserPlus,
   Volume2,
   X,
@@ -32,10 +33,12 @@ import {
   formatTime,
   type AppSettings,
   type AttachmentInfo,
+  type BlockedPeer,
   type BootstrapState,
   type ChatMessage,
   type LocalUpdateArtifact,
   type PeerStatus,
+  type PendingPeerRequest,
   type ReactionInfo,
   type RoomConfig,
   type ToastNotice,
@@ -75,6 +78,8 @@ export default function App() {
   const [peers, setPeers] = useState<PeerStatus[]>([]);
   const [coordinatorPeerId, setCoordinatorPeerId] = useState<string | null>(null);
   const [localUpdate, setLocalUpdate] = useState<LocalUpdateArtifact | null>(null);
+  const [pendingRequests, setPendingRequests] = useState<PendingPeerRequest[]>([]);
+  const [blockedPeers, setBlockedPeers] = useState<BlockedPeer[]>([]);
 
   const [composerText, setComposerText] = useState("");
   const [pendingFiles, setPendingFiles] = useState<string[]>([]);
@@ -144,6 +149,7 @@ export default function App() {
       ],
       turnServer: null,
       autoReconnect: true,
+      requireApproval: true,
       autoCheckUpdates: true,
       updatePriority: "p2p_first",
       githubRepo: "LeonLando/MyDiscord",
@@ -203,6 +209,8 @@ export default function App() {
         setMessages(st.messages);
         setPeers(st.peers);
         setCoordinatorPeerId(st.coordinatorPeerId);
+        setPendingRequests(st.pendingRequests || []);
+        setBlockedPeers(st.blockedPeers || []);
         setLoading(false);
 
         if (st.settings.autoCheckUpdates) {
@@ -303,6 +311,21 @@ export default function App() {
     unlisteners.push(
       listen<LocalUpdateArtifact>("local-update-changed", (ev) => {
         setLocalUpdate(ev.payload);
+      })
+    );
+
+    unlisteners.push(
+      listen<PendingPeerRequest[]>("pending-requests-updated", (ev) => {
+        setPendingRequests(ev.payload);
+        if (ev.payload.length > 0 && settingsRef.current?.soundEffects) {
+          playBeep(740, 0.12);
+        }
+      })
+    );
+
+    unlisteners.push(
+      listen<BlockedPeer[]>("blocked-peers-updated", (ev) => {
+        setBlockedPeers(ev.payload);
       })
     );
 
@@ -936,6 +959,54 @@ export default function App() {
           </div>
         </header>
 
+        {/* Pending approval requests banner */}
+        {pendingRequests.map((req) => (
+          <div
+            key={req.peerId}
+            className="update-banner"
+            style={{ background: "rgba(240, 178, 50, 0.16)", borderBottomColor: "rgba(240, 178, 50, 0.45)" }}
+          >
+            <div className="update-banner-left">
+              <ShieldAlert size={16} color="#f0b232" />
+              <span>
+                <strong>{req.name}</strong> просится в комнату ({req.peerId.slice(0, 10)}...)
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button
+                className="btn btn-success"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                onClick={async () => {
+                  await invoke("resolve_pending_peer", { peerId: req.peerId, action: "approve" });
+                  pushToast(`${req.name} принят в комнату`, "success");
+                }}
+              >
+                Принять
+              </button>
+              <button
+                className="btn btn-secondary"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                onClick={async () => {
+                  await invoke("resolve_pending_peer", { peerId: req.peerId, action: "reject" });
+                  pushToast(`Запрос от ${req.name} отклонён`, "info");
+                }}
+              >
+                Отклонить
+              </button>
+              <button
+                className="btn btn-danger"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                onClick={async () => {
+                  await invoke("resolve_pending_peer", { peerId: req.peerId, action: "block" });
+                  pushToast(`${req.name} заблокирован`, "warn");
+                }}
+              >
+                В бан
+              </button>
+            </div>
+          </div>
+        ))}
+
         {/* Auto-update banner */}
         {updateCheck?.updateAvailable && !updateBannerDismissed && (
           <div className="update-banner">
@@ -1164,6 +1235,22 @@ export default function App() {
               <RefreshCw size={12} /> Переподключить голос
             </button>
           )}
+          <button
+            className="btn btn-danger"
+            style={{ width: "100%", marginTop: 6, padding: "5px 10px", fontSize: 12 }}
+            onClick={async () => {
+              const target = volumePopover.peer;
+              setVolumePopover(null);
+              const list = await invoke<BlockedPeer[]>("block_peer", {
+                peerId: target.peerId,
+                name: target.name,
+              });
+              setBlockedPeers(list);
+              pushToast(`${target.name} заблокирован и отключён`, "warn");
+            }}
+          >
+            <ShieldAlert size={12} /> Заблокировать
+          </button>
         </div>
       )}
 
@@ -1225,6 +1312,8 @@ export default function App() {
           localUpdate={localUpdate}
           updateCheck={updateCheck}
           checkingUpdate={checkingUpdate}
+          pendingRequests={pendingRequests}
+          blockedPeers={blockedPeers}
           onSaveProfile={handleSaveProfile}
           onSaveSettings={handleSaveSettings}
           onCheckUpdates={() => handleCheckUpdates(false)}
@@ -1233,6 +1322,24 @@ export default function App() {
           onReconnectAll={async () => {
             await invoke("reconnect_all_peers");
             pushToast("Запущено переподключение ко всем друзьям", "info");
+          }}
+          onResolvePending={async (peerId, action) => {
+            await invoke("resolve_pending_peer", { peerId, action });
+            if (action === "approve") pushToast("Друг принят в комнату", "success");
+            else if (action === "block") pushToast("Пользователь заблокирован", "warn");
+            else pushToast("Запрос отклонён", "info");
+          }}
+          onUnblockPeer={async (peerId) => {
+            const list = await invoke<BlockedPeer[]>("unblock_peer", { peerId });
+            setBlockedPeers(list);
+            pushToast("Пользователь разблокирован", "info");
+          }}
+          onRotateRoomSecret={async () => {
+            const res = await invoke<{ room: RoomConfig; inviteCode: string }>("rotate_room_secret");
+            setRoom(res.room);
+            setInviteCode(res.inviteCode);
+            await navigator.clipboard.writeText(res.inviteCode).catch(() => {});
+            pushToast("Новый код комнаты создан и скопирован! Старые коды больше не работают.", "success");
           }}
           onToast={pushToast}
           onClose={() => setSettingsOpen(false)}
