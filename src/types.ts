@@ -127,6 +127,7 @@ export interface PeerStatus {
   lastSeenAt: number;
   relayUrl: string | null;
   directAddrs: string[];
+  lastError?: string | null;
 }
 
 export interface NetworkDiagnostics {
@@ -235,8 +236,10 @@ export function connectionLabel(kind: string): { label: string; color: string } 
       return { label: "P2P", color: "#23a55a" };
     case "relay":
       return { label: "Relay", color: "#f0b232" };
+    case "waiting_approval":
+      return { label: "Ждём одобрения", color: "#f0b232" };
     case "reconnecting":
-      return { label: "Повтор...", color: "#f0b232" };
+      return { label: "Подключение...", color: "#f0b232" };
     default:
       return { label: "Офлайн", color: "#80848e" };
   }

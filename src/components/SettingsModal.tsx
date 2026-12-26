@@ -602,12 +602,17 @@ export function SettingsModal({
                     {diag.peers.map((p) => {
                       const c = connectionLabel(p.connectionKind);
                       return (
-                        <div key={p.peerId} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12.5 }}>
-                          <span>{p.name} {p.isCoordinator ? "👑" : ""}</span>
-                          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            <span className="conn-badge" style={{ color: c.color }}>{c.label}</span>
-                            {p.rttMs !== null && <span style={{ color: "var(--text-muted)" }}>{p.rttMs} мс</span>}
-                          </span>
+                        <div key={p.peerId} style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12.5 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                            <span>{p.name} {p.isCoordinator ? "👑" : ""}</span>
+                            <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                              <span className="conn-badge" style={{ color: c.color }}>{c.label}</span>
+                              {p.rttMs !== null && <span style={{ color: "var(--text-muted)" }}>{p.rttMs} мс</span>}
+                            </span>
+                          </div>
+                          {p.lastError && !p.connected && (
+                            <span style={{ fontSize: 11.5, color: "#f27a7d" }}>Причина: {p.lastError}</span>
+                          )}
                         </div>
                       );
                     })}

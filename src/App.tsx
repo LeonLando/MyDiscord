@@ -329,6 +329,15 @@ export default function App() {
       })
     );
 
+    unlisteners.push(
+      listen<{ peerId: string }>("alpn-mismatch", () => {
+        pushToast(
+          "Кто-то пытался подключиться со старой версией или другим кодом комнаты — проверьте, что у обоих свежая версия и новый код!",
+          "warn"
+        );
+      })
+    );
+
     // Tauri native drag-and-drop files
     const webview = getCurrentWebview();
     unlisteners.push(
@@ -841,20 +850,34 @@ export default function App() {
               <div className="section-header">
                 <span>Не в сети — {offlinePeers.length}</span>
               </div>
-              {offlinePeers.map((p) => (
-                <div key={p.peerId} className="peer-row offline">
-                  <div className="avatar" style={{ background: p.color }}>
-                    {p.name.charAt(0).toUpperCase()}
-                    <span className="status-dot" style={{ background: "#80848e" }} />
-                  </div>
-                  <div className="peer-info">
-                    <div className="peer-name-line">
-                      <span className="peer-name">{p.name}</span>
+              {offlinePeers.map((p) => {
+                const c = connectionLabel(p.connectionKind);
+                return (
+                  <div
+                    key={p.peerId}
+                    className={`peer-row ${p.connectionKind === "offline" ? "offline" : ""}`}
+                    title={p.lastError || undefined}
+                  >
+                    <div className="avatar" style={{ background: p.color }}>
+                      {p.name.charAt(0).toUpperCase()}
+                      <span className="status-dot" style={{ background: c.color }} />
                     </div>
-                    <div className="peer-sub">Офлайн</div>
+                    <div className="peer-info">
+                      <div className="peer-name-line">
+                        <span className="peer-name">{p.name}</span>
+                      </div>
+                      <div className="peer-sub" style={{ color: p.connectionKind !== "offline" ? c.color : undefined }}>
+                        {c.label}
+                      </div>
+                      {p.lastError && p.connectionKind === "offline" && (
+                        <div style={{ fontSize: 10.5, color: "#f27a7d", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {p.lastError}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -13,7 +13,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode,
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -24,6 +24,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 
 const INVITE_PREFIX: &str = "MYDC1:";
+
+const DEFAULT_FALLBACK_RELAYS: &[&str] = &[
+    "https://euc1-1.relay.n0.iroh.link./",
+    "https://use1-1.relay.n0.iroh.link./",
+    "https://usw1-1.relay.n0.iroh.link./",
+    "https://aps1-1.relay.n0.iroh.link./",
+];
 
 fn ct_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -173,20 +180,67 @@ fn classify_connection(conn: &Connection) -> (String, Option<u32>) {
     (kind.to_string(), rtt_ms)
 }
 
-fn build_endpoint_addr(info: &PeerEndpointInfo) -> Result<EndpointAddr> {
+fn build_endpoint_addr_candidates(
+    info: &PeerEndpointInfo,
+    custom_relay: Option<&str>,
+) -> Result<Vec<EndpointAddr>> {
     let id = EndpointId::from_str(&info.peer_id).context("Invalid peer EndpointId")?;
-    let mut addrs: BTreeSet<TransportAddr> = BTreeSet::new();
+    let mut direct_addrs: BTreeSet<TransportAddr> = BTreeSet::new();
     for s in &info.direct_addrs {
         if let Ok(sock) = s.parse::<SocketAddr>() {
-            addrs.insert(TransportAddr::Ip(sock));
+            direct_addrs.insert(TransportAddr::Ip(sock));
         }
     }
-    if let Some(relay_str) = &info.relay_url {
+
+    // Build ordered relay list: peer's own relay first, then custom relay, then EU-first defaults
+    let mut relay_urls: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm = trimmed.trim_end_matches('/').trim_end_matches('.');
+        if !relay_urls
+            .iter()
+            .any(|existing| existing.trim_end_matches('/').trim_end_matches('.') == norm)
+        {
+            relay_urls.push(trimmed.to_string());
+        }
+    };
+
+    if let Some(r) = &info.relay_url {
+        push_unique(r);
+    }
+    if let Some(cr) = custom_relay {
+        push_unique(cr);
+    }
+    for def in DEFAULT_FALLBACK_RELAYS {
+        push_unique(def);
+    }
+
+    let mut out = Vec::new();
+    // Primary candidate: direct IPs + primary relay (fastest path: LAN/Radmin/direct/same relay)
+    let mut first_addrs = direct_addrs.clone();
+    if let Some(first_relay) = relay_urls.first() {
+        if let Ok(url) = url::Url::parse(first_relay) {
+            first_addrs.insert(TransportAddr::Relay(url.into()));
+        }
+    }
+    out.push(EndpointAddr {
+        id,
+        addrs: first_addrs,
+    });
+
+    // Fallback candidates: each alternative relay (in case peer switched relay or DNS is blocked)
+    for relay_str in relay_urls.iter().skip(1) {
         if let Ok(url) = url::Url::parse(relay_str) {
+            let mut addrs = BTreeSet::new();
             addrs.insert(TransportAddr::Relay(url.into()));
+            out.push(EndpointAddr { id, addrs });
         }
     }
-    Ok(EndpointAddr { id, addrs })
+
+    Ok(out)
 }
 
 async fn write_frame(send: &mut iroh::endpoint::SendStream, data: &[u8]) -> Result<()> {
@@ -248,6 +302,10 @@ pub struct P2PNode {
     voice: Arc<LocalVoiceState>,
     active_peers: Arc<RwLock<HashMap<String, ActivePeer>>>,
     pending_requests: Arc<RwLock<HashMap<String, PendingEntry>>>,
+    dialing_peers: Arc<RwLock<HashSet<String>>>,
+    peer_conn_state: Arc<RwLock<HashMap<String, String>>>,
+    peer_errors: Arc<RwLock<HashMap<String, String>>>,
+    last_alpn_warn_ms: AtomicI64,
     lan_discovery_active: AtomicBool,
     shutdown_flag: AtomicBool,
     preferred_coordinator: Arc<RwLock<Option<String>>>,
@@ -264,25 +322,53 @@ impl P2PNode {
         let room = storage.get_room().ok().flatten();
         let (alpn_chat, alpn_stream) = derive_room_alpns(room.as_ref());
 
-        let mut builder = Endpoint::builder(presets::N0)
-            .secret_key(secret_key)
-            .alpns(vec![alpn_chat.clone(), alpn_stream.clone()]);
+        let build_endpoint = |use_eu_pin: bool| {
+            let mut builder = Endpoint::builder(presets::N0)
+                .secret_key(secret_key.clone())
+                .alpns(vec![alpn_chat.clone(), alpn_stream.clone()]);
 
-        // Custom relay (e.g., user's own cheap Russian VPS iroh-relay)
-        let custom_relay = settings.custom_relay_url.trim();
-        if !custom_relay.is_empty() {
-            if let Ok(parsed_url) = url::Url::parse(custom_relay) {
-                let relay_url: iroh::RelayUrl = parsed_url.into();
-                let relay_cfg = Arc::new(RelayConfig::new(relay_url.clone(), None));
-                let relay_map = RelayMap::empty();
-                relay_map.insert(relay_url, relay_cfg);
-                builder = builder.relay_mode(RelayMode::Custom(relay_map));
+            let custom_relay = settings.custom_relay_url.trim();
+            if !custom_relay.is_empty() {
+                if let Ok(parsed_url) = url::Url::parse(custom_relay) {
+                    let relay_url: iroh::RelayUrl = parsed_url.into();
+                    let relay_cfg = Arc::new(RelayConfig::new(relay_url.clone(), None));
+                    let relay_map = RelayMap::empty();
+                    relay_map.insert(relay_url, relay_cfg);
+                    builder = builder.relay_mode(RelayMode::Custom(relay_map));
+                }
+            } else if settings.network_mode == "lan_only" {
+                builder = builder.relay_mode(RelayMode::Disabled);
+            } else if use_eu_pin {
+                // Pin fast Frankfurt EU relay (45 ms from RU) so all friends always meet on the
+                // same relay even when dns.iroh.link lookup is blocked or apps restart.
+                let eu_map = RelayMap::from_iter([iroh::defaults::prod::default_eu_relay()]);
+                builder = builder.relay_mode(RelayMode::Custom(eu_map));
             }
-        } else if settings.network_mode == "lan_only" {
-            builder = builder.relay_mode(RelayMode::Disabled);
-        }
+            builder
+        };
 
-        let endpoint = builder.bind().await.context("Не удалось запустить сетевой узел")?;
+        let mut endpoint = build_endpoint(true)
+            .bind()
+            .await
+            .context("Не удалось запустить сетевой узел")?;
+
+        // Wait up to 4s for relay connection; if pinned EU relay is unreachable, fall back to full N0 map
+        if settings.network_mode != "lan_only" && settings.custom_relay_url.trim().is_empty() {
+            let ok = tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online())
+                .await
+                .is_ok();
+            if !ok {
+                endpoint.close().await;
+                endpoint = build_endpoint(false)
+                    .bind()
+                    .await
+                    .context("Не удалось запустить сетевой узел")?;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online()).await;
+            }
+        } else if settings.network_mode != "lan_only" {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online()).await;
+        }
 
         // Enable mDNS local network discovery (Wi-Fi / Ethernet / Radmin VPN)
         let mut lan_ok = false;
@@ -294,9 +380,6 @@ impl P2PNode {
                 }
             }
         }
-
-        // Wait briefly for relay/network discovery without stalling startup on bad internet
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), endpoint.online()).await;
 
         let local_peer_id = endpoint.id().to_string();
         let node = Arc::new(Self {
@@ -316,6 +399,10 @@ impl P2PNode {
             }),
             active_peers: Arc::new(RwLock::new(HashMap::new())),
             pending_requests: Arc::new(RwLock::new(HashMap::new())),
+            dialing_peers: Arc::new(RwLock::new(HashSet::new())),
+            peer_conn_state: Arc::new(RwLock::new(HashMap::new())),
+            peer_errors: Arc::new(RwLock::new(HashMap::new())),
+            last_alpn_warn_ms: AtomicI64::new(0),
             lan_discovery_active: AtomicBool::new(lan_ok),
             shutdown_flag: AtomicBool::new(false),
             preferred_coordinator: Arc::new(RwLock::new(None)),
@@ -396,11 +483,25 @@ impl P2PNode {
                     return;
                 }
                 if alpn == this.alpn_chat.as_slice() {
-                    let _ = this.handle_chat_connection(conn, false).await;
+                    if let Err(e) = this.clone().handle_chat_connection(conn, false).await {
+                        let _ = this.app.emit(
+                            "connection-error",
+                            serde_json::json!({ "peerId": remote_str, "error": e.to_string() }),
+                        );
+                    }
                 } else if alpn == this.alpn_stream.as_slice() {
                     let _ = this.handle_stream_connection(conn).await;
                 } else {
                     conn.close(0u32.into(), b"forbidden");
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let prev = this.last_alpn_warn_ms.load(Ordering::Relaxed);
+                    if now - prev > 15_000 {
+                        this.last_alpn_warn_ms.store(now, Ordering::Relaxed);
+                        let _ = this.app.emit(
+                            "alpn-mismatch",
+                            serde_json::json!({ "peerId": remote_str }),
+                        );
+                    }
                 }
             });
         }
@@ -413,17 +514,93 @@ impl P2PNode {
         if self.active_peers.read().await.contains_key(&info.peer_id) {
             return Ok(());
         }
-        let addr = build_endpoint_addr(&info)?;
-        let conn = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            self.endpoint.connect(addr, &self.alpn_chat),
-        )
-        .await
-        .context("Таймаут подключения к другу")??;
+        {
+            let mut dialing = self.dialing_peers.write().await;
+            if !dialing.insert(info.peer_id.clone()) {
+                return Ok(());
+            }
+        }
 
+        // Update UI immediately so friend sees "Подключение..." instead of "Офлайн"
+        self.peer_conn_state
+            .write()
+            .await
+            .insert(info.peer_id.clone(), "reconnecting".to_string());
+        self.emit_peers_snapshot().await;
+
+        let settings = self.storage.get_settings().unwrap_or_default();
+        let custom_relay = if settings.custom_relay_url.trim().is_empty() {
+            None
+        } else {
+            Some(settings.custom_relay_url.trim())
+        };
+        let candidates = match build_endpoint_addr_candidates(&info, custom_relay) {
+            Ok(c) => c,
+            Err(e) => {
+                self.dialing_peers.write().await.remove(&info.peer_id);
+                self.peer_conn_state.write().await.remove(&info.peer_id);
+                self.peer_errors
+                    .write()
+                    .await
+                    .insert(info.peer_id.clone(), e.to_string());
+                self.emit_peers_snapshot().await;
+                return Err(e);
+            }
+        };
+
+        let mut last_err = anyhow!("Таймаут подключения к другу");
+        let mut connected: Option<Connection> = None;
+        for (idx, addr) in candidates.into_iter().enumerate() {
+            if self.shutdown_flag.load(Ordering::Relaxed)
+                || self.active_peers.read().await.contains_key(&info.peer_id)
+            {
+                self.dialing_peers.write().await.remove(&info.peer_id);
+                return Ok(());
+            }
+            let timeout_secs = if idx == 0 { 10 } else { 7 };
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                self.endpoint.connect(addr, &self.alpn_chat),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => {
+                    connected = Some(conn);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    last_err = anyhow!("{e}");
+                }
+                Err(_) => {
+                    last_err = anyhow!("Таймаут соединения (возможно, старый код, другая версия или сеть блокирует доступ)");
+                }
+            }
+        }
+
+        let Some(conn) = connected else {
+            self.dialing_peers.write().await.remove(&info.peer_id);
+            self.peer_conn_state.write().await.remove(&info.peer_id);
+            self.peer_errors
+                .write()
+                .await
+                .insert(info.peer_id.clone(), last_err.to_string());
+            self.emit_peers_snapshot().await;
+            return Err(last_err);
+        };
+
+        let peer_id = info.peer_id.clone();
         let this = self.clone();
         tokio::spawn(async move {
-            let _ = this.handle_chat_connection(conn, true).await;
+            let res = this.clone().handle_chat_connection(conn, true).await;
+            this.dialing_peers.write().await.remove(&peer_id);
+            if let Err(e) = res {
+                this.peer_conn_state.write().await.remove(&peer_id);
+                this.peer_errors
+                    .write()
+                    .await
+                    .insert(peer_id.clone(), e.to_string());
+                this.emit_peers_snapshot().await;
+            }
         });
         Ok(())
     }
@@ -530,7 +707,20 @@ impl P2PNode {
                 };
                 write_frame(&mut send, &serde_json::to_vec(&hello)?).await?;
 
-                let ack_bytes = read_frame(&mut recv, 1024 * 1024).await?;
+                // Show "waiting_approval" while host clicks Accept
+                let remote_key = conn.remote_id().to_string();
+                self.peer_conn_state
+                    .write()
+                    .await
+                    .insert(remote_key, "waiting_approval".to_string());
+                self.emit_peers_snapshot().await;
+
+                let ack_bytes = tokio::time::timeout(
+                    std::time::Duration::from_secs(125),
+                    read_frame(&mut recv, 1024 * 1024),
+                )
+                .await
+                .context("Друг не подтвердил вход за 2 минуты")??;
                 let ack: WireMessage = serde_json::from_slice(&ack_bytes)?;
                 match ack {
                     WireMessage::HelloAck {
@@ -784,7 +974,12 @@ impl P2PNode {
             last_seen_at: now_ms,
             relay_url: remote_relay,
             direct_addrs: remote_addrs,
+            last_error: None,
         };
+
+        self.peer_conn_state.write().await.remove(&remote_id);
+        self.peer_errors.write().await.remove(&remote_id);
+        self.dialing_peers.write().await.remove(&remote_id);
 
         let conn_id = self.ping_nonce.fetch_add(1, Ordering::Relaxed);
         {
@@ -1138,6 +1333,8 @@ impl P2PNode {
 
     pub async fn build_peers_snapshot(&self) -> (Vec<PeerStatus>, Option<String>) {
         let coord = self.compute_coordinator_id().await;
+        let conn_states = self.peer_conn_state.read().await.clone();
+        let peer_errs = self.peer_errors.read().await.clone();
         let mut map: HashMap<String, PeerStatus> = HashMap::new();
 
         // Include known offline peers
@@ -1145,6 +1342,11 @@ impl P2PNode {
             if kp.peer_id == self.local_peer_id {
                 continue;
             }
+            let state_kind = conn_states
+                .get(&kp.peer_id)
+                .cloned()
+                .unwrap_or_else(|| "offline".to_string());
+            let last_error = peer_errs.get(&kp.peer_id).cloned();
             map.insert(
                 kp.peer_id.clone(),
                 PeerStatus {
@@ -1152,7 +1354,7 @@ impl P2PNode {
                     name: kp.name,
                     color: kp.color,
                     connected: false,
-                    connection_kind: "offline".to_string(),
+                    connection_kind: state_kind,
                     rtt_ms: None,
                     is_coordinator: false,
                     in_voice: false,
@@ -1165,6 +1367,7 @@ impl P2PNode {
                     last_seen_at: kp.last_seen_at,
                     relay_url: kp.relay_url,
                     direct_addrs: kp.direct_addrs,
+                    last_error,
                 },
             );
         }

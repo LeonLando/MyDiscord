@@ -203,6 +203,7 @@ pub struct PeerStatus {
     pub last_seen_at: i64,
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
