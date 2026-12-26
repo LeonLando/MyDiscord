@@ -641,6 +641,7 @@ async fn download_and_install_update(
 
     let node = ensure_node(&state, &app).await?;
     let mut downloaded_path = None;
+    let mut last_error: Option<String> = None;
 
     // Try P2P first if available
     if info.source.as_deref() == Some("p2p") {
@@ -651,6 +652,7 @@ async fn download_and_install_update(
             {
                 Ok(p) => downloaded_path = Some(p),
                 Err(p2p_err) => {
+                    last_error = Some(format!("P2P: {p2p_err}"));
                     // Fallback to GitHub automatically if P2P transfer broke
                     let settings = state.storage.get_settings().unwrap_or_default();
                     if settings.update_priority != "p2p_only" {
@@ -658,31 +660,38 @@ async fn download_and_install_update(
                             "update-fallback",
                             serde_json::json!({ "reason": p2p_err.to_string() }),
                         );
-                        if let Ok(gh) = updater::check_github_release(&settings.github_repo).await {
-                            if let Some(url) = gh.download_url {
-                                let app_c = app.clone();
-                                let p = updater::download_github_update(
-                                    state.storage.clone(),
-                                    &url,
-                                    gh.file_name.as_deref().unwrap_or(&file_name),
-                                    gh.sha256.as_deref(),
-                                    &version,
-                                    &notes,
-                                    move |received, total| {
-                                        let _ = app_c.emit(
-                                            "update-download-progress",
-                                            serde_json::json!({
-                                                "id": "github",
-                                                "received": received,
-                                                "total": total,
-                                                "percent": if total > 0 { (received as f64 / total as f64) * 100.0 } else { 0.0 }
-                                            }),
-                                        );
-                                    },
-                                )
-                                .await
-                                .map_err(|e| e.to_string())?;
-                                downloaded_path = Some(p);
+                        match updater::check_github_release(&settings.github_repo).await {
+                            Ok(gh) => {
+                                if let Some(url) = gh.download_url {
+                                    let app_c = app.clone();
+                                    let p = updater::download_github_update(
+                                        state.storage.clone(),
+                                        &url,
+                                        gh.file_name.as_deref().unwrap_or(&file_name),
+                                        gh.sha256.as_deref(),
+                                        &version,
+                                        &notes,
+                                        move |received, total| {
+                                            let _ = app_c.emit(
+                                                "update-download-progress",
+                                                serde_json::json!({
+                                                    "id": "github",
+                                                    "received": received,
+                                                    "total": total,
+                                                    "percent": if total > 0 { (received as f64 / total as f64) * 100.0 } else { 0.0 }
+                                                }),
+                                            );
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|e| format!("P2P: {p2p_err} | GitHub: {e}"))?;
+                                    downloaded_path = Some(p);
+                                } else {
+                                    last_error = Some(format!("P2P: {p2p_err} | На GitHub ещё нет релиза v{version}"));
+                                }
+                            }
+                            Err(gh_err) => {
+                                last_error = Some(format!("P2P: {p2p_err} | GitHub: {gh_err}"));
                             }
                         }
                     } else {
@@ -721,7 +730,8 @@ async fn download_and_install_update(
         downloaded_path = Some(p);
     }
 
-    let installer_path = downloaded_path.ok_or_else(|| "Не удалось скачать обновление".to_string())?;
+    let installer_path = downloaded_path
+        .ok_or_else(|| last_error.unwrap_or_else(|| "Не удалось скачать обновление".to_string()))?;
     updater::launch_installer_and_exit(&installer_path).map_err(|e| e.to_string())?;
     node.shutdown().await;
     app.exit(0);

@@ -1589,6 +1589,11 @@ impl P2PNode {
                             send.write_all(&buf[..n]).await?;
                         }
                         send.finish()?;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            send.stopped(),
+                        )
+                        .await;
                     }
                     _ => {
                         let hdr = StreamResponseHeader {
@@ -1629,6 +1634,7 @@ impl P2PNode {
                             sha256: Some(art.sha256),
                         };
                         write_frame(&mut send, &serde_json::to_vec(&hdr)?).await?;
+                        self.log_event(format!("Передаём обновление v{version} другу ({} байт)", art.file_size)).await;
                         let mut file = tokio::fs::File::open(&art.local_path).await?;
                         let mut buf = vec![0u8; 64 * 1024];
                         loop {
@@ -1639,6 +1645,11 @@ impl P2PNode {
                             send.write_all(&buf[..n]).await?;
                         }
                         send.finish()?;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            send.stopped(),
+                        )
+                        .await;
                     }
                     _ => {
                         let hdr = StreamResponseHeader {
@@ -1674,15 +1685,23 @@ impl P2PNode {
         }
 
         // Try original sender first, then any other connected peer who might have cached it
-        let mut candidates: Vec<(String, EndpointAddr)> = Vec::new();
+        let mut candidates: Vec<PeerEndpointInfo> = Vec::new();
         {
             let peers = self.active_peers.read().await;
+            let to_info = |id: &str, ap: &ActivePeer| PeerEndpointInfo {
+                peer_id: id.to_string(),
+                name: ap.status.name.clone(),
+                color: ap.status.color.clone(),
+                relay_url: ap.status.relay_url.clone(),
+                direct_addrs: ap.status.direct_addrs.clone(),
+                last_seen_at: ap.status.last_seen_at,
+            };
             if let Some(ap) = peers.get(&att.source_peer_id) {
-                candidates.push((att.source_peer_id.clone(), ap.conn.remote_id().into()));
+                candidates.push(to_info(&att.source_peer_id, ap));
             }
             for (id, ap) in peers.iter() {
                 if id != &att.source_peer_id {
-                    candidates.push((id.clone(), ap.conn.remote_id().into()));
+                    candidates.push(to_info(id, ap));
                 }
             }
         }
@@ -1701,10 +1720,10 @@ impl P2PNode {
         let tmp = self.storage.files_dir.join(format!("{}.part", att.id));
 
         let mut last_err = anyhow!("Файл недоступен");
-        for (_pid, addr) in candidates {
+        for peer_info in candidates {
             let res = self
                 .stream_request_to_file(
-                    addr,
+                    &peer_info,
                     StreamRequest::GetFile {
                         room_secret: room.secret.clone(),
                         attachment_id: att.id.clone(),
@@ -1743,12 +1762,19 @@ impl P2PNode {
             .storage
             .get_room()?
             .ok_or_else(|| anyhow!("Комната не настроена"))?;
-        let addr: EndpointAddr = {
+        let peer_info: PeerEndpointInfo = {
             let peers = self.active_peers.read().await;
             let ap = peers
                 .get(peer_id)
                 .ok_or_else(|| anyhow!("Друг отключился"))?;
-            ap.conn.remote_id().into()
+            PeerEndpointInfo {
+                peer_id: peer_id.to_string(),
+                name: ap.status.name.clone(),
+                color: ap.status.color.clone(),
+                relay_url: ap.status.relay_url.clone(),
+                direct_addrs: ap.status.direct_addrs.clone(),
+                last_seen_at: ap.status.last_seen_at,
+            }
         };
 
         let safe_name = std::path::Path::new(file_name)
@@ -1760,7 +1786,7 @@ impl P2PNode {
 
         let actual_sha = self
             .stream_request_to_file(
-                addr,
+                &peer_info,
                 StreamRequest::GetUpdate {
                     room_secret: room.secret.clone(),
                     version: version.to_string(),
@@ -1790,14 +1816,39 @@ impl P2PNode {
 
     async fn stream_request_to_file(
         &self,
-        addr: EndpointAddr,
+        peer_info: &PeerEndpointInfo,
         req: StreamRequest,
         tmp_path: &PathBuf,
         expected_sha256: Option<&str>,
         progress_event: &str,
         item_id: &str,
     ) -> Result<String> {
-        let conn = self.endpoint.connect(addr, &self.alpn_stream).await?;
+        let settings = self.storage.get_settings().unwrap_or_default();
+        let custom_relay = if settings.custom_relay_url.trim().is_empty() {
+            None
+        } else {
+            Some(settings.custom_relay_url.trim())
+        };
+        let candidates = build_endpoint_addr_candidates(peer_info, custom_relay)?;
+        let mut last_err = anyhow!("Не удалось открыть поток к другу");
+        let mut connected: Option<Connection> = None;
+        for (idx, addr) in candidates.into_iter().enumerate() {
+            let secs = if idx == 0 { 10 } else { 7 };
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(secs),
+                self.endpoint.connect(addr, &self.alpn_stream),
+            )
+            .await
+            {
+                Ok(Ok(c)) => {
+                    connected = Some(c);
+                    break;
+                }
+                Ok(Err(e)) => last_err = anyhow!("{e}"),
+                Err(_) => last_err = anyhow!("Таймаут соединения при скачивании"),
+            }
+        }
+        let conn = connected.ok_or(last_err)?;
         let (mut send, mut recv) = conn.open_bi().await?;
         write_frame(&mut send, &serde_json::to_vec(&req)?).await?;
         send.finish()?;
