@@ -619,6 +619,17 @@ export function SettingsModal({
                   </div>
                 )}
 
+                {diag && diag.recentLogs && diag.recentLogs.length > 0 && (
+                  <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <strong style={{ marginBottom: 2 }}>Журнал подключений</strong>
+                    <div style={{ fontFamily: "Consolas, monospace", fontSize: 11, color: "var(--text-subtle)", maxHeight: 140, overflowY: "auto", display: "flex", flexDirection: "column", gap: 2 }}>
+                      {diag.recentLogs.map((line, i) => (
+                        <div key={i}>{line}</div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div className="field">
                   <label>Режим подключения</label>
                   <select

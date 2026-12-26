@@ -313,6 +313,7 @@ pub struct P2PNode {
     dialing_peers: Arc<RwLock<HashSet<String>>>,
     peer_conn_state: Arc<RwLock<HashMap<String, String>>>,
     peer_errors: Arc<RwLock<HashMap<String, String>>>,
+    recent_logs: Arc<RwLock<Vec<String>>>,
     last_alpn_warn_ms: AtomicI64,
     lan_discovery_active: AtomicBool,
     shutdown_flag: AtomicBool,
@@ -390,6 +391,7 @@ impl P2PNode {
             dialing_peers: Arc::new(RwLock::new(HashSet::new())),
             peer_conn_state: Arc::new(RwLock::new(HashMap::new())),
             peer_errors: Arc::new(RwLock::new(HashMap::new())),
+            recent_logs: Arc::new(RwLock::new(Vec::new())),
             last_alpn_warn_ms: AtomicI64::new(0),
             lan_discovery_active: AtomicBool::new(lan_ok),
             shutdown_flag: AtomicBool::new(false),
@@ -411,6 +413,16 @@ impl P2PNode {
         Ok(node)
     }
 
+    pub async fn log_event(&self, msg: impl Into<String>) {
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        let line = format!("[{ts}] {}", msg.into());
+        let mut logs = self.recent_logs.write().await;
+        if logs.len() >= 40 {
+            logs.remove(0);
+        }
+        logs.push(line);
+    }
+
     pub fn local_addr_snapshot(&self) -> (Option<String>, Vec<String>) {
         let addr = self.endpoint.addr();
         let mut relay_url: Option<String> = None;
@@ -428,7 +440,20 @@ impl P2PNode {
                 _ => {}
             }
         }
+        direct_addrs.sort();
+        direct_addrs.dedup();
         (relay_url, direct_addrs)
+    }
+
+    fn local_host_ips(&self) -> Vec<String> {
+        let (_, addrs) = self.local_addr_snapshot();
+        let mut ips: Vec<String> = addrs
+            .into_iter()
+            .filter_map(|s| s.parse::<SocketAddr>().ok().map(|sa| sa.ip().to_string()))
+            .collect();
+        ips.sort();
+        ips.dedup();
+        ips
     }
 
     pub fn self_endpoint_info(&self, profile: &UserProfile) -> PeerEndpointInfo {
@@ -471,7 +496,9 @@ impl P2PNode {
                     return;
                 }
                 if alpn == this.alpn_chat.as_slice() {
+                    this.log_event(format!("Входящее подключение от {}...", &remote_str[..8.min(remote_str.len())])).await;
                     if let Err(e) = this.clone().handle_chat_connection(conn, false).await {
+                        this.log_event(format!("Ошибка входящего {}: {e}", &remote_str[..8.min(remote_str.len())])).await;
                         let _ = this.app.emit(
                             "connection-error",
                             serde_json::json!({ "peerId": remote_str, "error": e.to_string() }),
@@ -481,6 +508,7 @@ impl P2PNode {
                     let _ = this.handle_stream_connection(conn).await;
                 } else {
                     conn.close(0u32.into(), b"forbidden");
+                    this.log_event(format!("Отклонён чужой/старый ALPN от {}...", &remote_str[..8.min(remote_str.len())])).await;
                     let now = chrono::Utc::now().timestamp_millis();
                     let prev = this.last_alpn_warn_ms.load(Ordering::Relaxed);
                     if now - prev > 15_000 {
@@ -595,8 +623,12 @@ impl P2PNode {
 
     async fn maintenance_loop(self: Arc<Self>) {
         let mut tick: u64 = 0;
-        let (mut last_relay, mut last_addrs) = self.local_addr_snapshot();
+        let (mut last_relay, _) = self.local_addr_snapshot();
+        let mut last_host_ips = self.local_host_ips();
         let mut no_relay_ticks: u64 = 0;
+        let mut last_net_change = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap_or_else(std::time::Instant::now);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             if self.shutdown_flag.load(Ordering::Relaxed) {
@@ -604,10 +636,11 @@ impl P2PNode {
             }
             tick += 1;
 
-            // 0) Detect VPN toggle / network switch / dropped relay and auto-hop immediately
+            // 0) Detect real VPN toggle / network switch (host IPs changed) or dropped relay
             let settings = self.storage.get_settings().unwrap_or_default();
-            let (cur_relay, cur_addrs) = self.local_addr_snapshot();
-            let addrs_changed = cur_addrs != last_addrs;
+            let (cur_relay, _) = self.local_addr_snapshot();
+            let cur_host_ips = self.local_host_ips();
+            let host_ips_changed = cur_host_ips != last_host_ips && !cur_host_ips.is_empty();
             let relay_changed = cur_relay != last_relay;
 
             if settings.network_mode != "lan_only" && cur_relay.is_none() {
@@ -616,21 +649,28 @@ impl P2PNode {
                 no_relay_ticks = 0;
             }
 
-            if addrs_changed || no_relay_ticks >= 3 {
+            let cooldown_ok = last_net_change.elapsed() >= std::time::Duration::from_secs(25);
+            if cooldown_ok && (host_ips_changed || no_relay_ticks >= 4) {
                 no_relay_ticks = 0;
+                last_net_change = std::time::Instant::now();
+                self.log_event(if host_ips_changed {
+                    "Смена сети/VPN — обновляем соединение".to_string()
+                } else {
+                    "Потерян релей — пробуем другой сервер".to_string()
+                })
+                .await;
                 self.endpoint.network_change().await;
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(3),
                     self.endpoint.online(),
                 )
                 .await;
-                let (new_relay, new_addrs) = self.local_addr_snapshot();
+                let (new_relay, _) = self.local_addr_snapshot();
                 last_relay = new_relay;
-                last_addrs = new_addrs;
+                last_host_ips = self.local_host_ips();
                 let _ = self.broadcast_peer_list().await;
             } else if relay_changed {
                 last_relay = cur_relay;
-                last_addrs = cur_addrs;
                 let _ = self.broadcast_peer_list().await;
             }
 
@@ -726,21 +766,31 @@ impl P2PNode {
                 };
                 write_frame(&mut send, &serde_json::to_vec(&hello)?).await?;
 
-                // Show "waiting_approval" while host clicks Accept
                 let remote_key = conn.remote_id().to_string();
-                self.peer_conn_state
-                    .write()
-                    .await
-                    .insert(remote_key, "waiting_approval".to_string());
-                self.emit_peers_snapshot().await;
+                self.log_event(format!("Отправлен Hello → {}...", &remote_key[..8.min(remote_key.len())])).await;
 
-                let ack_bytes = tokio::time::timeout(
-                    std::time::Duration::from_secs(125),
-                    read_frame(&mut recv, 1024 * 1024),
-                )
-                .await
-                .context("Друг не подтвердил вход за 2 минуты")??;
-                let ack: WireMessage = serde_json::from_slice(&ack_bytes)?;
+                // Wait for either WaitingApproval receipt (confirms host really saw our request!)
+                // or immediate HelloAck.
+                let ack = loop {
+                    let ack_bytes = tokio::time::timeout(
+                        std::time::Duration::from_secs(125),
+                        read_frame(&mut recv, 1024 * 1024),
+                    )
+                    .await
+                    .context("Друг не ответил (проверьте, что у него открыт MyDiscord)")??;
+                    let msg: WireMessage = serde_json::from_slice(&ack_bytes)?;
+                    match msg {
+                        WireMessage::WaitingApproval { .. } => {
+                            self.log_event("Хост получил запрос и должен нажать «Принять»".to_string()).await;
+                            self.peer_conn_state
+                                .write()
+                                .await
+                                .insert(remote_key.clone(), "waiting_approval".to_string());
+                            self.emit_peers_snapshot().await;
+                        }
+                        other => break other,
+                    }
+                };
                 match ack {
                     WireMessage::HelloAck {
                         ok,
@@ -851,7 +901,17 @@ impl P2PNode {
                                     },
                                 );
                             }
+                            self.log_event(format!("Запрос на вход от «{name}» — ждём подтверждения")).await;
+                            // Confirm receipt back to v0.1.4+ friends (skip for older versions to stay compatible)
+                            if updater::is_newer_version(&app_version, "0.1.3") {
+                                let receipt = WireMessage::WaitingApproval {
+                                    peer_id: self.local_peer_id.clone(),
+                                    name: profile.name.clone(),
+                                };
+                                let _ = write_frame(&mut send, &serde_json::to_vec(&receipt)?).await;
+                            }
                             self.emit_pending_requests().await;
+                            self.emit_peers_snapshot().await;
 
                             let decision = tokio::time::timeout(
                                 std::time::Duration::from_secs(120),
@@ -1413,12 +1473,14 @@ impl P2PNode {
 
     pub async fn emit_peers_snapshot(&self) {
         let (peers, coord) = self.build_peers_snapshot().await;
+        let pending = self.list_pending_requests().await;
         let _ = self.app.emit(
             "peers-updated",
             serde_json::json!({
                 "peers": peers,
                 "coordinatorPeerId": coord,
                 "localIsCoordinator": coord.as_deref() == Some(self.local_peer_id.as_str()),
+                "pendingRequests": pending,
             }),
         );
     }
@@ -1428,6 +1490,7 @@ impl P2PNode {
         let has_ipv6 = local_addrs.iter().any(|s| s.starts_with('['));
         let (peers, coord) = self.build_peers_snapshot().await;
         let connected_count = peers.iter().filter(|p| p.connected).count();
+        let recent_logs = self.recent_logs.read().await.clone();
         NetworkDiagnostics {
             local_peer_id: self.local_peer_id.clone(),
             local_relay_url: relay_url.clone(),
@@ -1439,6 +1502,7 @@ impl P2PNode {
             connected_count,
             total_known_peers: peers.len(),
             peers,
+            recent_logs,
         }
     }
 

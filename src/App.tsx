@@ -230,9 +230,22 @@ export default function App() {
     const unlisteners: Promise<() => void>[] = [];
 
     unlisteners.push(
-      listen<{ peers: PeerStatus[]; coordinatorPeerId: string | null }>("peers-updated", (ev) => {
+      listen<{
+        peers: PeerStatus[];
+        coordinatorPeerId: string | null;
+        pendingRequests?: PendingPeerRequest[];
+      }>("peers-updated", (ev) => {
         setPeers(ev.payload.peers);
         setCoordinatorPeerId(ev.payload.coordinatorPeerId);
+        if (ev.payload.pendingRequests) {
+          setPendingRequests(ev.payload.pendingRequests);
+        }
+      })
+    );
+
+    unlisteners.push(
+      listen<{ peerId: string; error: string }>("connection-error", (ev) => {
+        pushToast(`Ошибка входящего подключения: ${ev.payload.error}`, "warn");
       })
     );
 

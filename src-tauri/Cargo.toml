@@ -1,6 +1,6 @@
 [package]
 name = "mydiscord"
-version = "0.1.3"
+version = "0.1.4"
 description = "Lightweight P2P voice, screen share, and chat app for friends"
 authors = ["LeonLando"]
 edition = "2021"

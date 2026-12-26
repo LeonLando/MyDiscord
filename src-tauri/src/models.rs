@@ -219,6 +219,7 @@ pub struct NetworkDiagnostics {
     pub connected_count: usize,
     pub total_known_peers: usize,
     pub peers: Vec<PeerStatus>,
+    pub recent_logs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +296,10 @@ pub enum WireMessage {
         screen_sharing: bool,
         relay_url: Option<String>,
         direct_addrs: Vec<String>,
+    },
+    WaitingApproval {
+        peer_id: String,
+        name: String,
     },
     HelloAck {
         ok: bool,

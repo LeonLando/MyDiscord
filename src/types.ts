@@ -141,6 +141,7 @@ export interface NetworkDiagnostics {
   connectedCount: number;
   totalKnownPeers: number;
   peers: PeerStatus[];
+  recentLogs?: string[];
 }
 
 export interface UpdateCheckResult {
