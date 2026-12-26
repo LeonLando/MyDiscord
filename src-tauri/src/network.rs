@@ -218,27 +218,27 @@ fn build_endpoint_addr_candidates(
     }
 
     let mut out = Vec::new();
-    // 1) Primary candidate: direct IPs + primary relay (LAN / Radmin VPN / direct / same relay)
-    let mut first_addrs = direct_addrs.clone();
+    // 1) Pure direct candidate FIRST (LAN / Radmin VPN 26.x / IPv6 / IPv4 — instant ~40ms, zero n0 relay needed!)
+    if !direct_addrs.is_empty() {
+        out.push(EndpointAddr {
+            id,
+            addrs: direct_addrs.clone(),
+        });
+    }
+
+    // 2) Combined candidate: direct IPs + peer's primary relay (helps NAT hole-punching + same-relay fallback)
+    let mut combined = direct_addrs;
     if let Some(first_relay) = relay_urls.first() {
         if let Ok(url) = url::Url::parse(first_relay) {
-            first_addrs.insert(TransportAddr::Relay(url.into()));
+            combined.insert(TransportAddr::Relay(url.into()));
         }
     }
     out.push(EndpointAddr {
         id,
-        addrs: first_addrs,
+        addrs: combined,
     });
 
-    // 2) Pure direct candidate (connects over LAN / Radmin VPN / IPv6 / IPv4 even if ALL relays are blocked)
-    if !direct_addrs.is_empty() {
-        out.push(EndpointAddr {
-            id,
-            addrs: direct_addrs,
-        });
-    }
-
-    // 3) Fallback candidates: hop across all other relays (survives VPN toggle / blocked relay / stale invite)
+    // 3) Fallback candidates: hop across alternative relays (or custom Russian VPS relay)
     for relay_str in relay_urls.iter().skip(1) {
         if let Ok(url) = url::Url::parse(relay_str) {
             let mut addrs = BTreeSet::new();
@@ -609,7 +609,7 @@ impl P2PNode {
                 self.dialing_peers.write().await.remove(&info.peer_id);
                 return Ok(());
             }
-            let timeout_secs = if idx == 0 { 10 } else { 7 };
+            let timeout_secs = if idx == 0 { 6 } else if idx == 1 { 10 } else { 7 };
             match tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
                 self.endpoint.connect(addr, &self.alpn_chat),
@@ -643,9 +643,21 @@ impl P2PNode {
         let peer_id = info.peer_id.clone();
         let this = self.clone();
         tokio::spawn(async move {
+            let (kind, rtt) = classify_connection(&conn);
+            this.log_event(format!(
+                "Канал открыт → {}... ({kind}, {:?} мс)",
+                &peer_id[..8.min(peer_id.len())],
+                rtt
+            ))
+            .await;
             let res = this.clone().handle_chat_connection(conn, true).await;
             this.dialing_peers.write().await.remove(&peer_id);
             if let Err(e) = res {
+                this.log_event(format!(
+                    "Ошибка исходящего {}: {e}",
+                    &peer_id[..8.min(peer_id.len())]
+                ))
+                .await;
                 this.peer_conn_state.write().await.remove(&peer_id);
                 this.peer_errors
                     .write()

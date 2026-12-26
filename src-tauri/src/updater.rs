@@ -300,11 +300,33 @@ pub fn launch_installer_and_exit(installer_path: &Path) -> Result<()> {
     if !installer_path.exists() {
         return Err(anyhow!("Файл установщика не найден"));
     }
-    // Launch Windows NSIS installer; /S installs silently, without killing parent mid-spawn
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new(installer_path)
-            .args(["/S"])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // NSIS /S installs silently and exits without relaunching the app.
+        // Spawn a detached hidden cmd helper that waits for the installer to finish,
+        // then relaunches the freshly installed MyDiscord executable automatically.
+        let installer = installer_path.to_string_lossy().replace('"', "");
+        let fallback_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let installed_exe = std::env::var("LOCALAPPDATA")
+            .map(|base| PathBuf::from(base).join("MyDiscord").join("mydiscord.exe"))
+            .ok()
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or(fallback_exe);
+
+        let relaunch_target = installed_exe.replace('"', "");
+        let script = format!(
+            "timeout /t 1 /nobreak >nul & start /wait \"\" \"{installer}\" /S & timeout /t 1 /nobreak >nul & start \"\" \"{relaunch_target}\""
+        );
+
+        std::process::Command::new("cmd.exe")
+            .args(["/C", &script])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .context("Не удалось запустить установщик")?;
     }
