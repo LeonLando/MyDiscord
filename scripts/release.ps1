@@ -38,13 +38,14 @@ Copy-Item -Force $exe.FullName $destExe
 $hash = (Get-FileHash -Path $destExe -Algorithm SHA256).Hash.ToLower()
 "$hash  $($exe.Name)" | Set-Content -Path "$destExe.sha256" -Encoding ASCII
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $meta = @{
     version  = $ver
     fileName = $exe.Name
     sha256   = $hash
     notes    = $Notes
 } | ConvertTo-Json -Depth 3
-$meta | Set-Content -Path "$outDir\latest-meta.json" -Encoding UTF8
+[System.IO.File]::WriteAllText("$outDir\latest-meta.json", $meta, $utf8NoBom)
 
 # Copy into local MyDiscord updates folder so friends get it over P2P immediately!
 $localUpdates = Join-Path $env:LOCALAPPDATA "leonlando\MyDiscord\data\updates"
@@ -60,7 +61,7 @@ $localMeta = @{
     localPath = $seedExe
     notes     = $Notes
 } | ConvertTo-Json -Depth 3
-$localMeta | Set-Content -Path "$localUpdates\local-update.json" -Encoding UTF8
+[System.IO.File]::WriteAllText("$localUpdates\local-update.json", $localMeta, $utf8NoBom)
 
 Write-Host ""
 Write-Host "Готово! MyDiscord v$ver собран." -ForegroundColor Green
