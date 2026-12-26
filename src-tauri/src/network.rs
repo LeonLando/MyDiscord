@@ -219,7 +219,7 @@ fn build_endpoint_addr_candidates(
     }
 
     let mut out = Vec::new();
-    // Primary candidate: direct IPs + primary relay (fastest path: LAN/Radmin/direct/same relay)
+    // 1) Primary candidate: direct IPs + primary relay (LAN / Radmin VPN / direct / same relay)
     let mut first_addrs = direct_addrs.clone();
     if let Some(first_relay) = relay_urls.first() {
         if let Ok(url) = url::Url::parse(first_relay) {
@@ -231,7 +231,15 @@ fn build_endpoint_addr_candidates(
         addrs: first_addrs,
     });
 
-    // Fallback candidates: each alternative relay (in case peer switched relay or DNS is blocked)
+    // 2) Pure direct candidate (connects over LAN / Radmin VPN / IPv6 / IPv4 even if ALL relays are blocked)
+    if !direct_addrs.is_empty() {
+        out.push(EndpointAddr {
+            id,
+            addrs: direct_addrs,
+        });
+    }
+
+    // 3) Fallback candidates: hop across all other relays (survives VPN toggle / blocked relay / stale invite)
     for relay_str in relay_urls.iter().skip(1) {
         if let Ok(url) = url::Url::parse(relay_str) {
             let mut addrs = BTreeSet::new();
@@ -322,51 +330,31 @@ impl P2PNode {
         let room = storage.get_room().ok().flatten();
         let (alpn_chat, alpn_stream) = derive_room_alpns(room.as_ref());
 
-        let build_endpoint = |use_eu_pin: bool| {
-            let mut builder = Endpoint::builder(presets::N0)
-                .secret_key(secret_key.clone())
-                .alpns(vec![alpn_chat.clone(), alpn_stream.clone()]);
+        // Keep ALL 4 N0 relays available so iroh automatically picks the fastest REACHABLE relay
+        // whether VPN is ON or OFF (and auto-hops if one region gets blocked/drops).
+        let mut builder = Endpoint::builder(presets::N0)
+            .secret_key(secret_key)
+            .alpns(vec![alpn_chat.clone(), alpn_stream.clone()]);
 
-            let custom_relay = settings.custom_relay_url.trim();
-            if !custom_relay.is_empty() {
-                if let Ok(parsed_url) = url::Url::parse(custom_relay) {
-                    let relay_url: iroh::RelayUrl = parsed_url.into();
-                    let relay_cfg = Arc::new(RelayConfig::new(relay_url.clone(), None));
-                    let relay_map = RelayMap::empty();
-                    relay_map.insert(relay_url, relay_cfg);
-                    builder = builder.relay_mode(RelayMode::Custom(relay_map));
-                }
-            } else if settings.network_mode == "lan_only" {
-                builder = builder.relay_mode(RelayMode::Disabled);
-            } else if use_eu_pin {
-                // Pin fast Frankfurt EU relay (45 ms from RU) so all friends always meet on the
-                // same relay even when dns.iroh.link lookup is blocked or apps restart.
-                let eu_map = RelayMap::from_iter([iroh::defaults::prod::default_eu_relay()]);
-                builder = builder.relay_mode(RelayMode::Custom(eu_map));
+        let custom_relay = settings.custom_relay_url.trim();
+        if !custom_relay.is_empty() {
+            if let Ok(parsed_url) = url::Url::parse(custom_relay) {
+                let relay_url: iroh::RelayUrl = parsed_url.into();
+                let relay_cfg = Arc::new(RelayConfig::new(relay_url.clone(), None));
+                let relay_map = RelayMap::empty();
+                relay_map.insert(relay_url, relay_cfg);
+                builder = builder.relay_mode(RelayMode::Custom(relay_map));
             }
-            builder
-        };
+        } else if settings.network_mode == "lan_only" {
+            builder = builder.relay_mode(RelayMode::Disabled);
+        }
 
-        let mut endpoint = build_endpoint(true)
+        let endpoint = builder
             .bind()
             .await
             .context("Не удалось запустить сетевой узел")?;
 
-        // Wait up to 4s for relay connection; if pinned EU relay is unreachable, fall back to full N0 map
-        if settings.network_mode != "lan_only" && settings.custom_relay_url.trim().is_empty() {
-            let ok = tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online())
-                .await
-                .is_ok();
-            if !ok {
-                endpoint.close().await;
-                endpoint = build_endpoint(false)
-                    .bind()
-                    .await
-                    .context("Не удалось запустить сетевой узел")?;
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online()).await;
-            }
-        } else if settings.network_mode != "lan_only" {
+        if settings.network_mode != "lan_only" {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online()).await;
         }
 
@@ -607,12 +595,44 @@ impl P2PNode {
 
     async fn maintenance_loop(self: Arc<Self>) {
         let mut tick: u64 = 0;
+        let (mut last_relay, mut last_addrs) = self.local_addr_snapshot();
+        let mut no_relay_ticks: u64 = 0;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             if self.shutdown_flag.load(Ordering::Relaxed) {
                 break;
             }
             tick += 1;
+
+            // 0) Detect VPN toggle / network switch / dropped relay and auto-hop immediately
+            let settings = self.storage.get_settings().unwrap_or_default();
+            let (cur_relay, cur_addrs) = self.local_addr_snapshot();
+            let addrs_changed = cur_addrs != last_addrs;
+            let relay_changed = cur_relay != last_relay;
+
+            if settings.network_mode != "lan_only" && cur_relay.is_none() {
+                no_relay_ticks += 1;
+            } else {
+                no_relay_ticks = 0;
+            }
+
+            if addrs_changed || no_relay_ticks >= 3 {
+                no_relay_ticks = 0;
+                self.endpoint.network_change().await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    self.endpoint.online(),
+                )
+                .await;
+                let (new_relay, new_addrs) = self.local_addr_snapshot();
+                last_relay = new_relay;
+                last_addrs = new_addrs;
+                let _ = self.broadcast_peer_list().await;
+            } else if relay_changed {
+                last_relay = cur_relay;
+                last_addrs = cur_addrs;
+                let _ = self.broadcast_peer_list().await;
+            }
 
             // 1) Refresh RTT and connection path kind + send ping heartbeat
             let nonce = self.ping_nonce.fetch_add(1, Ordering::Relaxed);
@@ -639,7 +659,6 @@ impl P2PNode {
 
             // 2) Auto-reconnect to offline known peers every 6 seconds
             if tick % 2 == 1 {
-                let settings = self.storage.get_settings().unwrap_or_default();
                 if settings.auto_reconnect && self.storage.get_room().ok().flatten().is_some() {
                     let mut candidates = self.storage.list_known_peers().unwrap_or_default();
                     if let Some(room) = self.storage.get_room().ok().flatten() {
