@@ -1,0 +1,111 @@
+name: Release MyDiscord (Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag/version to build (e.g. v0.1.6)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $raw = "${{ github.event.inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            $raw = "${{ github.ref_name }}"
+          }
+          $clean = $raw.TrimStart('v', 'V')
+          if ($clean -notmatch '^\d+\.\d+\.\d+') {
+            $conf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+            $clean = $conf.version
+            $raw = "v$clean"
+          }
+          Write-Output "tag=$raw" >> $env:GITHUB_OUTPUT
+          Write-Output "version=$clean" >> $env:GITHUB_OUTPUT
+          Write-Host "Building MyDiscord $raw ($clean)"
+
+          # Sync version into project manifests so binary version always matches the tag
+          (Get-Content "package.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$clean`"" | Set-Content "package.json" -NoNewline
+          (Get-Content "src-tauri/tauri.conf.json" -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$clean`"" | Set-Content "src-tauri/tauri.conf.json" -NoNewline
+          (Get-Content "src-tauri/Cargo.toml" -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$clean`"" | Set-Content "src-tauri/Cargo.toml" -NoNewline
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri Windows installer
+        run: npm run tauri build
+
+      - name: Prepare release artifacts (EXE + SHA-256 + latest-meta.json)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $bundleDir = "src-tauri/target/release/bundle/nsis"
+          $exe = Get-ChildItem -Path $bundleDir -Filter "*setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $exe) {
+            throw "No NSIS setup.exe found in $bundleDir"
+          }
+
+          New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
+          $destExe = Join-Path "release-out" $exe.Name
+          Copy-Item -Force $exe.FullName $destExe
+
+          $hash = (Get-FileHash -Path $destExe -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText("$destExe.sha256", "$hash  $($exe.Name)`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          $notes = (git log -1 --pretty=%B).Trim()
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "MyDiscord v$ver"
+          }
+
+          $meta = @{
+            version  = $ver
+            fileName = $exe.Name
+            sha256   = $hash
+            notes    = $notes
+          } | ConvertTo-Json -Depth 3
+          [System.IO.File]::WriteAllText("release-out/latest-meta.json", $meta, (New-Object System.Text.UTF8Encoding($false)))
+
+          Get-ChildItem "release-out" | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          make_latest: "true"
+          files: |
+            release-out/*setup.exe
+            release-out/*.sha256
+            release-out/latest-meta.json

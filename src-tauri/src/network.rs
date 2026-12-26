@@ -29,7 +29,6 @@ const DEFAULT_FALLBACK_RELAYS: &[&str] = &[
     "https://euc1-1.relay.n0.iroh.link./",
     "https://use1-1.relay.n0.iroh.link./",
     "https://usw1-1.relay.n0.iroh.link./",
-    "https://aps1-1.relay.n0.iroh.link./",
 ];
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -331,10 +330,17 @@ impl P2PNode {
         let room = storage.get_room().ok().flatten();
         let (alpn_chat, alpn_stream) = derive_room_alpns(room.as_ref());
 
-        // Keep ALL 4 N0 relays available so iroh automatically picks the fastest REACHABLE relay
+        // Keep ALL N0 relays available so iroh automatically picks the fastest REACHABLE relay
         // whether VPN is ON or OFF (and auto-hops if one region gets blocked/drops).
+        let mut transport_builder = iroh::endpoint::QuicTransportConfig::builder()
+            .keep_alive_interval(std::time::Duration::from_secs(3));
+        if let Ok(idle) = std::time::Duration::from_secs(45).try_into() {
+            transport_builder = transport_builder.max_idle_timeout(Some(idle));
+        }
+
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
+            .transport_config(transport_builder.build())
             .alpns(vec![alpn_chat.clone(), alpn_stream.clone()]);
 
         let custom_relay = settings.custom_relay_url.trim();
@@ -398,6 +404,13 @@ impl P2PNode {
             preferred_coordinator: Arc::new(RwLock::new(None)),
         });
 
+        let (startup_relay, startup_addrs) = node.local_addr_snapshot();
+        node.log_event(format!(
+            "Старт v{APP_VERSION} | relay={:?} | addrs={:?}",
+            startup_relay, startup_addrs
+        ))
+        .await;
+
         // Start accept loop
         let n_accept = node.clone();
         tokio::spawn(async move {
@@ -416,11 +429,30 @@ impl P2PNode {
     pub async fn log_event(&self, msg: impl Into<String>) {
         let ts = chrono::Local::now().format("%H:%M:%S");
         let line = format!("[{ts}] {}", msg.into());
-        let mut logs = self.recent_logs.write().await;
-        if logs.len() >= 40 {
-            logs.remove(0);
+        {
+            let mut logs = self.recent_logs.write().await;
+            if logs.len() >= 60 {
+                logs.remove(0);
+            }
+            logs.push(line.clone());
         }
-        logs.push(line);
+        // Also persist to %LOCALAPPDATA%\leonlando\MyDiscord\data\network.log (auto-trimmed)
+        if let Some(parent) = self.storage.files_dir.parent() {
+            let log_path = parent.join("network.log");
+            let too_big = std::fs::metadata(&log_path)
+                .map(|m| m.len() > 120_000)
+                .unwrap_or(false);
+            let opts = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(!too_big)
+                .truncate(too_big)
+                .open(&log_path);
+            if let Ok(mut f) = opts {
+                use std::io::Write;
+                let _ = writeln!(f, "{line}");
+            }
+        }
     }
 
     pub fn local_addr_snapshot(&self) -> (Option<String>, Vec<String>) {
@@ -498,11 +530,15 @@ impl P2PNode {
                 if alpn == this.alpn_chat.as_slice() {
                     this.log_event(format!("Входящее подключение от {}...", &remote_str[..8.min(remote_str.len())])).await;
                     if let Err(e) = this.clone().handle_chat_connection(conn, false).await {
-                        this.log_event(format!("Ошибка входящего {}: {e}", &remote_str[..8.min(remote_str.len())])).await;
-                        let _ = this.app.emit(
-                            "connection-error",
-                            serde_json::json!({ "peerId": remote_str, "error": e.to_string() }),
-                        );
+                        let err_str = e.to_string();
+                        this.log_event(format!("Ошибка входящего {}: {err_str}", &remote_str[..8.min(remote_str.len())])).await;
+                        // Don't spam toast popups on transient probe/half-open timeouts
+                        if !err_str.to_lowercase().contains("timed out") {
+                            let _ = this.app.emit(
+                                "connection-error",
+                                serde_json::json!({ "peerId": remote_str, "error": err_str }),
+                            );
+                        }
                     }
                 } else if alpn == this.alpn_stream.as_slice() {
                     let _ = this.handle_stream_connection(conn).await;
@@ -697,7 +733,7 @@ impl P2PNode {
                 self.emit_peers_snapshot().await;
             }
 
-            // 2) Auto-reconnect to offline known peers every 6 seconds
+            // 2) Auto-reconnect to offline known peers with polite stagger so both sides don't collide
             if tick % 2 == 1 {
                 if settings.auto_reconnect && self.storage.get_room().ok().flatten().is_some() {
                     let mut candidates = self.storage.list_known_peers().unwrap_or_default();
@@ -715,6 +751,11 @@ impl P2PNode {
                             || active_ids.contains(&cand.peer_id)
                             || self.storage.is_peer_blocked(&cand.peer_id)
                         {
+                            continue;
+                        }
+                        // Lower peer_id dials every 6s; higher peer_id only steps in every 18s
+                        let is_primary_dialer = self.local_peer_id < cand.peer_id;
+                        if !is_primary_dialer && tick % 6 != 3 {
                             continue;
                         }
                         let n = self.clone();
@@ -738,9 +779,13 @@ impl P2PNode {
             .ok_or_else(|| anyhow!("Профиль не настроен"))?;
 
         let (mut send, mut recv) = if initiator {
-            conn.open_bi().await?
+            tokio::time::timeout(std::time::Duration::from_secs(12), conn.open_bi())
+                .await
+                .context("Таймаут открытия канала (open_bi)")??
         } else {
-            conn.accept_bi().await?
+            tokio::time::timeout(std::time::Duration::from_secs(15), conn.accept_bi())
+                .await
+                .context("Таймаут ожидания приветствия (accept_bi)")??
         };
 
         let (my_relay, my_addrs) = self.local_addr_snapshot();
