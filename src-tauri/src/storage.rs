@@ -308,12 +308,6 @@ impl Storage {
         Ok(list)
     }
 
-    pub fn clear_known_peers(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM known_peers", [])?;
-        Ok(())
-    }
-
     pub fn load_or_create_ed25519_key(&self) -> Result<[u8; 32]> {
         if let Some(hex_key) = self.get_kv("ed25519_signing_key")? {
             if let Ok(bytes) = hex::decode(hex_key.trim()) {

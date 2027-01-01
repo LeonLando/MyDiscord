@@ -702,8 +702,8 @@ export function SettingsModal({
                       });
                     }}
                   >
-                    <option value="rnnoise">ИИ-шумодав RNNoise (быстрый, как в Discord)</option>
-                    <option value="gtcrn">ИИ-шумодав GTCRN (новинка, лучше режет клавиатуру)</option>
+                    <option value="rnnoise">ИИ RNNoise (лёгкий, для любого ПК)</option>
+                    <option value="gtcrn">ИИ GTCRN (тяжелее, лучше режет клавиатуру)</option>
                     <option value="browser">Стандартный (WebRTC)</option>
                     <option value="off">Выключено (для студийных микрофонов)</option>
                   </select>
@@ -975,6 +975,13 @@ export function SettingsModal({
                   </div>
                 )}
 
+                <Toggle
+                  title="Принимать только подписанные пакеты (Ed25519)"
+                  desc="Полностью блокирует старых клиентов без криптоподписи (включайте, когда все друзья на v0.4+)"
+                  checked={!!draft.requireSignedSignals}
+                  onChange={(v) => setDraft({ ...draft, requireSignedSignals: v })}
+                />
+
                 <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   <strong>Сбросить код приглашения (если код утёк)</strong>
                   <span>Создаёт новый секретный ключ комнаты. Старые коды перестанут работать мгновенно — нужно будет отправить друзьям новый код.</span>
@@ -1223,6 +1230,22 @@ export function SettingsModal({
                     <option value={30}>30 дней (рекомендуется)</option>
                     <option value={90}>90 дней</option>
                     <option value={0}>Не удалять по сроку</option>
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label>Автозагрузка фото в чате (крупнее — по клику)</label>
+                  <select
+                    className="select"
+                    value={draft.autoDownloadImageMaxMb ?? 8}
+                    onChange={(e) => setDraft({ ...draft, autoDownloadImageMaxMb: parseInt(e.target.value, 10) })}
+                  >
+                    <option value={0}>Выключить автозагрузку</option>
+                    <option value={2}>До 2 МБ</option>
+                    <option value={5}>До 5 МБ</option>
+                    <option value={8}>До 8 МБ (рекомендуется)</option>
+                    <option value={15}>До 15 МБ</option>
+                    <option value={25}>До 25 МБ</option>
                   </select>
                 </div>
 

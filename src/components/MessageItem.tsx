@@ -71,6 +71,7 @@ function AttachmentView({
   const [imgUrl, setImgUrl] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [dangerOpen, setDangerOpen] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [inView, setInView] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -119,8 +120,9 @@ function AttachmentView({
       invoke<string | null>("read_image_data_url", { attachmentId: att.id })
         .then((url) => setImgUrl(url))
         .catch(() => {});
-    } else if (isVideo && !videoUrl && att.fileSize <= 40 * 1024 * 1024) {
-      invoke<string | null>("read_video_data_url", { attachmentId: att.id })
+    } else if (isVideo && !videoUrl) {
+      // Stream locally over authenticated HTTP Range server (zero base64 RAM spike!)
+      invoke<string | null>("get_media_stream_url", { attachmentId: att.id })
         .then((url) => setVideoUrl(url))
         .catch(() => {});
     }
@@ -129,10 +131,8 @@ function AttachmentView({
   const openFile = () => {
     if (!att.localPath) return;
     if (isDangerousFile) {
-      const ok = window.confirm(
-        `Внимание! «${att.fileName}» — исполняемый файл или скрипт.\nЗапускать его можно только если вы полностью доверяете отправителю.\n\nВсё равно открыть?`
-      );
-      if (!ok) return;
+      setDangerOpen(true);
+      return;
     }
     invoke("open_file_default", { path: att.localPath }).catch(() => {});
   };
@@ -142,8 +142,38 @@ function AttachmentView({
     }
   };
 
-  const renderCtxMenu = () =>
-    ctxMenu ? (
+  const renderCtxMenu = () => (
+    <>
+      {dangerOpen && att.localPath && (
+        <div className="modal-backdrop" onClick={() => setDangerOpen(false)}>
+          <div className="modal-card" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>Осторожно: исполняемый файл</h2>
+            </div>
+            <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <p style={{ margin: 0, color: "var(--text-subtle)", lineHeight: 1.5 }}>
+                Файл <strong>«{att.fileName}»</strong> является программой или скриптом. Запускайте его только если полностью доверяете отправителю.
+              </p>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <button className="btn btn-secondary" onClick={() => setDangerOpen(false)}>
+                  Отмена
+                </button>
+                <button
+                  className="btn btn-danger"
+                  onClick={() => {
+                    const p = att.localPath!;
+                    setDangerOpen(false);
+                    invoke("open_file_default", { path: p }).catch(() => {});
+                  }}
+                >
+                  Всё равно открыть
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {ctxMenu ? (
       <div
         className="room-ctx-menu"
         style={{
@@ -187,7 +217,9 @@ function AttachmentView({
           </>
         )}
       </div>
-    ) : null;
+      ) : null}
+    </>
+  );
 
   if (att.isImage && att.localPath && !imgUrl) {
     return (
@@ -257,7 +289,7 @@ function AttachmentView({
     );
   }
 
-  if (isVideo && att.localPath && att.fileSize <= 40 * 1024 * 1024 && !videoUrl) {
+  if (isVideo && att.localPath && !videoUrl) {
     return (
       <div ref={wrapRef} className="file-card" style={{ minWidth: 240, color: "var(--text-muted)", fontSize: 12 }}>
         Подготовка видео {att.fileName}...

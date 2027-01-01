@@ -62,6 +62,7 @@ export interface AppSettings {
   autoReconnect: boolean;
 
   requireApproval: boolean;
+  requireSignedSignals?: boolean;
 
   autoCheckUpdates: boolean;
   updatePriority: "p2p_first" | "github_only" | "p2p_only" | string;

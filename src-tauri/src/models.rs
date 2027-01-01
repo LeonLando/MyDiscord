@@ -82,6 +82,7 @@ pub struct AppSettings {
 
     // Security & Access Control
     pub require_approval: bool,
+    pub require_signed_signals: bool,
 
     // Updates
     pub auto_check_updates: bool,
@@ -143,6 +144,7 @@ impl Default for AppSettings {
             auto_reconnect: true,
 
             require_approval: true,
+            require_signed_signals: false,
 
             auto_check_updates: true,
             update_priority: "p2p_first".to_string(),

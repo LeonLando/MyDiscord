@@ -21,13 +21,26 @@ if ($Version -ne "") {
 $tauriConf = Get-Content "$root\src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json
 $ver = $tauriConf.version
 
+if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+    $rcPath = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "rc.exe" -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -like "*\x64\rc.exe" } |
+        Select-Object -First 1
+    if ($rcPath) {
+        $env:RC = $rcPath.FullName
+        $env:Path = "$($rcPath.DirectoryName);$env:Path"
+    }
+}
+
 Write-Host "Сборка MyDiscord v$ver..." -ForegroundColor Cyan
 npm run tauri build
+if ($LASTEXITCODE -ne 0) {
+    throw "Сборка tauri build завершилась с кодом $LASTEXITCODE"
+}
 
 $bundleDir = "$root\src-tauri\target\release\bundle\nsis"
-$exe = Get-ChildItem -Path $bundleDir -Filter "*setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$exe = Get-ChildItem -Path $bundleDir -Filter "*_${ver}_*setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $exe) {
-    throw "Не найден установщик в $bundleDir"
+    throw "Не найден установщик v$ver в $bundleDir"
 }
 
 $outDir = "$root\release-artifacts"

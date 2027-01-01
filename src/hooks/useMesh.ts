@@ -1707,11 +1707,10 @@ export function useMesh({
         });
         const newTrack = pipeline.outputStream.getAudioTracks()[0];
         const oldTrack = localAudioRef.current?.getAudioTracks()[0];
-        if (newTrack) {
+        if (newTrack && oldTrack) {
           for (const entry of entriesRef.current.values()) {
-            const sender = entry.pc
-              .getSenders()
-              .find((s) => s.track === oldTrack || s.track?.kind === "audio");
+            // Strictly match oldTrack so we NEVER accidentally replace screen-share audio!
+            const sender = entry.pc.getSenders().find((s) => s.track === oldTrack);
             if (sender) {
               await sender.replaceTrack(newTrack).catch(() => {});
             }

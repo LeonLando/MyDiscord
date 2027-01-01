@@ -1,4 +1,5 @@
 mod hotkeys;
+mod media_server;
 mod models;
 mod signaling;
 mod storage;
@@ -42,6 +43,7 @@ struct AppState {
     recent_logs: Arc<RwLock<Vec<String>>>,
     incoming_transfers: RwLock<HashMap<String, IncomingTransfer>>,
     hotkey_config: Arc<RwLock<HotkeyConfig>>,
+    media_server: Arc<media_server::MediaServer>,
     quitting: AtomicBool,
 }
 
@@ -730,6 +732,23 @@ async fn set_room_color(
 }
 
 #[tauri::command]
+async fn get_media_stream_url(
+    state: State<'_, Arc<AppState>>,
+    attachment_id: String,
+) -> Result<Option<String>, String> {
+    let att = state
+        .storage
+        .get_attachment(&attachment_id)
+        .map_err(|e| e.to_string())?;
+    let Some(a) = att else { return Ok(None); };
+    let Some(lp) = a.local_path else { return Ok(None); };
+    if !Path::new(&lp).exists() {
+        return Ok(None);
+    }
+    Ok(Some(state.media_server.url_for(&a.id)))
+}
+
+#[tauri::command]
 async fn read_video_data_url(
     state: State<'_, Arc<AppState>>,
     attachment_id: String,
@@ -1068,15 +1087,22 @@ async fn append_incoming_file_chunk(
     transfer_id: String,
     data_base64: String,
 ) -> Result<(), String> {
-    let tmp_path = {
+    let (tmp_path, max_size) = {
         let map = state.incoming_transfers.read().await;
         map.get(&transfer_id)
-            .map(|t| t.tmp_path.clone())
+            .map(|t| (t.tmp_path.clone(), t.file_size))
             .ok_or_else(|| "Передача не найдена".to_string())?
     };
     let bytes = STANDARD
         .decode(data_base64.trim())
         .map_err(|e| e.to_string())?;
+    // Enforce declared file size so a malicious peer cannot fill up the disk!
+    let cur_len = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+    if max_size > 0 && cur_len.saturating_add(bytes.len() as u64) > max_size {
+        let _ = std::fs::remove_file(&tmp_path);
+        state.incoming_transfers.write().await.remove(&transfer_id);
+        return Err("Получено больше данных, чем заявленный размер файла".to_string());
+    }
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1525,6 +1551,7 @@ pub fn run() {
         false,
     );
     let hotkey_config = Arc::new(RwLock::new(HotkeyConfig::from_settings(&init_settings)));
+    let media_server = Arc::new(media_server::MediaServer::start(storage.clone()));
     let app_state = Arc::new(AppState {
         storage,
         local_peer_id,
@@ -1532,6 +1559,7 @@ pub fn run() {
         recent_logs: Arc::new(RwLock::new(Vec::new())),
         incoming_transfers: RwLock::new(HashMap::new()),
         hotkey_config: hotkey_config.clone(),
+        media_server,
         quitting: AtomicBool::new(false),
     });
 
@@ -1575,6 +1603,7 @@ pub fn run() {
             search_messages,
             read_image_data_url,
             read_video_data_url,
+            get_media_stream_url,
             get_file_source_meta,
             read_source_chunk,
             get_partial_file_size,

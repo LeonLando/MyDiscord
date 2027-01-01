@@ -129,9 +129,10 @@ fn decrypt_payload(key: &[u8; 32], encoded: &str) -> Result<Vec<u8>> {
         .decrypt(Nonce::from_slice(nonce_bytes), ct)
         .map_err(|_| anyhow!("Wrong room key or corrupted frame"))?;
 
-    let mut dec = GzDecoder::new(&compressed[..]);
+    // Bound decompression to 64 KB to block gzip-bomb DoS frames
+    let dec = GzDecoder::new(&compressed[..]);
     let mut plaintext = Vec::new();
-    dec.read_to_end(&mut plaintext)?;
+    dec.take(64 * 1024).read_to_end(&mut plaintext)?;
     Ok(plaintext)
 }
 
@@ -233,7 +234,14 @@ impl SignalingClient {
         }
         let topic = derive_room_topic(&room);
         let key = derive_room_key(&room);
-        let ed_seed = storage.load_or_create_ed25519_key().unwrap_or([0u8; 32]);
+        let ed_seed = match storage.load_or_create_ed25519_key() {
+            Ok(seed) => seed,
+            Err(_) => {
+                let mut r = [0u8; 32];
+                rand::fill(&mut r);
+                r
+            }
+        };
         let signing_key = SigningKey::from_bytes(&ed_seed);
         let pub_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
 
@@ -350,6 +358,10 @@ impl SignalingClient {
                         match next_item {
                             Ok(Some(Ok(chunk))) => {
                                 buf.push_str(&String::from_utf8_lossy(&chunk));
+                                if buf.len() > 64 * 1024 {
+                                    buf.clear();
+                                    continue;
+                                }
                                 while let Some(idx) = buf.find('\n') {
                                     let line = buf[..idx].trim().to_string();
                                     buf.drain(..=idx);
@@ -431,7 +443,18 @@ impl SignalingClient {
             return;
         }
 
+        // Replay protection: drop envelopes older than 5 minutes (or > 5 minutes in the future)
+        let now = chrono::Utc::now().timestamp_millis();
+        if (now - env.ts).abs() > 5 * 60 * 1000 {
+            return;
+        }
+
         // Verify Ed25519 signature + TOFU public key pinning to prevent peer_id spoofing!
+        let require_signed = self
+            .storage
+            .get_settings()
+            .map(|s| s.require_signed_signals)
+            .unwrap_or(false);
         match verify_envelope_signature(&env) {
             Ok(true) => {
                 if let Some(ref pk_hex) = env.pub_key {
@@ -449,7 +472,14 @@ impl SignalingClient {
                 }
             }
             Ok(false) => {
-                // Allow legacy pre-0.4.0 clients temporarily during rollout
+                if require_signed {
+                    self.log_event(format!(
+                        "БЛОК: неподписанный конверт от {} (требуется Ed25519)",
+                        &env.from_peer_id[..8.min(env.from_peer_id.len())]
+                    ))
+                    .await;
+                    return;
+                }
             }
             Err(_) => {
                 self.log_event(format!(
@@ -462,7 +492,6 @@ impl SignalingClient {
         }
 
         // Deduplicate messages
-        let now = chrono::Utc::now().timestamp_millis();
         {
             let mut seen = self.seen_ids.write().await;
             if seen.contains_key(&env.id) {

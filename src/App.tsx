@@ -193,6 +193,7 @@ export default function App() {
       turnServer: null,
       autoReconnect: true,
       requireApproval: true,
+      requireSignedSignals: false,
       autoCheckUpdates: true,
       updatePriority: "p2p_first",
       githubRepo: "LeonLando/MyDiscord",
@@ -560,6 +561,8 @@ export default function App() {
       setMessages(res.messages);
       setSearchQuery("");
       setReplyTo(null);
+      setTypingPeers({});
+      setPendingFiles([]);
       setUnreadByRoom((prev) => {
         const next = { ...prev };
         delete next[targetRoomId];
