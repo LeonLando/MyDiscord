@@ -12,8 +12,8 @@ import type {
 } from "../types";
 import type { PeerTrafficSnapshot, RoomTrafficSnapshot } from "../components/NetworkMonitorModal";
 import {
-  audioConstraintsForMode,
   createVoicePipeline,
+  openMicStream,
   resolveNoiseMode,
   tuneOpusSdp,
   type VoicePipeline,
@@ -234,6 +234,7 @@ export function useMesh({
   const localGateOpenRef = useRef<boolean>(false);
   const localSendingRtpRef = useRef<boolean>(false);
   const localMicLevelRef = useRef<number>(0);
+  const localMicLabelRef = useRef<string>("");
   const pttPressedRef = useRef(false);
   const prevBytesRef = useRef<Map<string, { bytes: number; ts: number }>>(new Map());
   const announcedRoomRef = useRef<string | null>(null);
@@ -1885,15 +1886,17 @@ export function useMesh({
     try {
       const s = settingsRef.current;
       const requestedMode = resolveNoiseMode(s.noiseSuppressionMode, s.noiseSuppression);
-      const audioConstraints = audioConstraintsForMode(requestedMode, {
-        micDeviceId: s.micDeviceId,
-        echoCancellation: s.echoCancellation,
-        autoGainControl: s.autoGainControl,
-      });
-      rawStream = await navigator.mediaDevices.getUserMedia({
-        audio: audioConstraints,
-        video: false,
-      });
+      const micRes = await openMicStream(
+        requestedMode,
+        {
+          micDeviceId: s.micDeviceId,
+          echoCancellation: s.echoCancellation,
+          autoGainControl: s.autoGainControl,
+        },
+        netLog
+      );
+      rawStream = micRes.stream;
+      localMicLabelRef.current = micRes.actualLabel;
 
       pipeline = await createVoicePipeline(rawStream, {
         noiseSuppressionMode: requestedMode,
@@ -1916,10 +1919,15 @@ export function useMesh({
       applyLocalAudioEnabled();
 
       // Add mic track to all already-open peer connections (renegotiates over DataChannel!)
-      const rawLabel = rawStream.getAudioTracks()[0]?.label || "default";
       netLog(
-        `Вход в голос (микрофон: ${rawLabel}, шумодав: ${pipeline.activeMode}, усиление: ${Math.round((s.micGain ?? 1.0) * 100)}%)`
+        `Вход в голос (микрофон: ${micRes.actualLabel}${micRes.fellBack ? " [FALLBACK!]" : ""}, шумодав: ${pipeline.activeMode}, усиление: ${Math.round((s.micGain ?? 1.0) * 100)}%)`
       );
+      if (micRes.fellBack) {
+        callbacksRef.current.onToast(
+          `Выбранный микрофон не открылся — используется «${micRes.actualLabel}»`,
+          "warn"
+        );
+      }
       for (const entry of entriesRef.current.values()) {
         for (const track of stream.getAudioTracks()) {
           const reusable = entry.pc
@@ -2040,6 +2048,7 @@ export function useMesh({
       voicePipelineRef.current = null;
     }
     localMicLevelRef.current = 0;
+    localMicLabelRef.current = "";
     localGateOpenRef.current = false;
     localSendingRtpRef.current = false;
     setInVoice(false);
@@ -2292,6 +2301,7 @@ export function useMesh({
       localInVoice: inVoiceRef.current,
       localMicLevel: localMicLevelRef.current,
       localMicGain: settingsRef.current.micGain ?? 1.0,
+      localMicLabel: localMicLabelRef.current,
       peers: outPeers,
     };
   }, [signalingOnline]);

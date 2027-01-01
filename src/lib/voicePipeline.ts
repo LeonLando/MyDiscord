@@ -140,26 +140,111 @@ export function resolveNoiseMode(
   return legacyNoiseSuppression ? "rnnoise" : "off";
 }
 
+export interface OpenMicResult {
+  stream: MediaStream;
+  actualLabel: string;
+  actualDeviceId: string;
+  fellBack: boolean;
+  fallbackReason?: string;
+}
+
 export function audioConstraintsForMode(
   mode: NoiseSuppressionMode,
   base: {
     micDeviceId?: string;
     echoCancellation: boolean;
     autoGainControl: boolean;
-  }
+  },
+  exactDevice = false
 ): MediaTrackConstraints {
   const c: MediaTrackConstraints = {
     echoCancellation: base.echoCancellation,
     // Disable browser NS when neural RNNoise runs to avoid double-muffling / underwater artifacts
     noiseSuppression: mode === "browser",
     autoGainControl: base.autoGainControl,
-    sampleRate: { ideal: 48000 },
-    channelCount: { ideal: 1 },
   };
   if (base.micDeviceId) {
-    c.deviceId = { ideal: base.micDeviceId };
+    // Do NOT force sampleRate/channelCount with deviceId: WebView2 silently falls back
+    // to Windows Default (wrong mic!) when USB PnP mics run at 44.1kHz/16kHz.
+    c.deviceId = exactDevice ? { exact: base.micDeviceId } : { ideal: base.micDeviceId };
   }
   return c;
+}
+
+/**
+ * Reliably opens the requested microphone in WebView2/Chromium.
+ * Uses { exact: deviceId } first (without forced sampleRate/channelCount) so WebView2
+ * never silently substitutes the Windows default microphone.
+ */
+export async function openMicStream(
+  mode: NoiseSuppressionMode,
+  base: {
+    micDeviceId?: string;
+    echoCancellation: boolean;
+    autoGainControl: boolean;
+  },
+  onLog?: (msg: string) => void
+): Promise<OpenMicResult> {
+  if (base.micDeviceId) {
+    // Attempt 1: exact deviceId + audio processing flags (no sampleRate/channelCount traps)
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraintsForMode(mode, base, true),
+        video: false,
+      });
+      const track = stream.getAudioTracks()[0];
+      return {
+        stream,
+        actualLabel: track?.label || "Выбранный микрофон",
+        actualDeviceId: track?.getSettings?.().deviceId || base.micDeviceId,
+        fellBack: false,
+      };
+    } catch (e1) {
+      onLog?.(`Не удалось открыть микрофон с фильтрами (${String(e1)}), пробуем напрямую...`);
+    }
+
+    // Attempt 2: exact deviceId ONLY (some USB PnP drivers reject EC/AGC constraints)
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { deviceId: { exact: base.micDeviceId } },
+        video: false,
+      });
+      const track = stream.getAudioTracks()[0];
+      return {
+        stream,
+        actualLabel: track?.label || "Выбранный микрофон",
+        actualDeviceId: track?.getSettings?.().deviceId || base.micDeviceId,
+        fellBack: false,
+      };
+    } catch (e2) {
+      onLog?.(`Выбранный микрофон недоступен (${String(e2)}), переключаемся на микрофон по умолчанию`);
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraintsForMode(mode, { ...base, micDeviceId: "" }, false),
+        video: false,
+      });
+      const track = stream.getAudioTracks()[0];
+      return {
+        stream,
+        actualLabel: track?.label || "По умолчанию",
+        actualDeviceId: track?.getSettings?.().deviceId || "",
+        fellBack: true,
+        fallbackReason: String(e2),
+      };
+    }
+  }
+
+  // No specific mic chosen -> open system default
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: audioConstraintsForMode(mode, base, false),
+    video: false,
+  });
+  const track = stream.getAudioTracks()[0];
+  return {
+    stream,
+    actualLabel: track?.label || "По умолчанию",
+    actualDeviceId: track?.getSettings?.().deviceId || "",
+    fellBack: false,
+  };
 }
 
 export async function createVoicePipeline(

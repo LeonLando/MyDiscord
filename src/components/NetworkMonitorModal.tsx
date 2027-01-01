@@ -46,6 +46,7 @@ export interface RoomTrafficSnapshot {
   localInVoice: boolean;
   localMicLevel: number;
   localMicGain: number;
+  localMicLabel?: string;
   peers: PeerTrafficSnapshot[];
 }
 
@@ -107,7 +108,7 @@ export function NetworkMonitorModal({
     if (!snap) return;
     const lines: string[] = [
       `MyDiscord Сеть и обмен`,
-      `Вы: ${snap.localName} (${snap.localPeerId.slice(0, 8)}) | в голосе: ${snap.localInVoice ? "да" : "нет"} | микрофон: level=${snap.localMicLevel.toFixed(4)} усиление=${Math.round(snap.localMicGain * 100)}%`,
+      `Вы: ${snap.localName} (${snap.localPeerId.slice(0, 8)}) | в голосе: ${snap.localInVoice ? "да" : "нет"} | микрофон: ${snap.localMicLabel || "-"} (level=${snap.localMicLevel.toFixed(4)}, усиление=${Math.round(snap.localMicGain * 100)}%)`,
       `Сигналинг: ${snap.signalingOnline ? "подключён" : "нет"} (${relayUrl})`,
       `Координатор комнаты: ${snap.coordinatorName}`,
       ``,

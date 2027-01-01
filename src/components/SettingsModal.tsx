@@ -28,8 +28,8 @@ import {
   type UserProfile,
 } from "../types";
 import {
-  audioConstraintsForMode,
   createVoicePipeline,
+  openMicStream,
   resolveNoiseMode,
   type NoiseSuppressionMode,
   type VoicePipeline,
@@ -99,12 +99,20 @@ export function SettingsModal({
   const [micLevel, setMicLevel] = useState(0);
   const [gateOpen, setGateOpen] = useState(false);
   const [activeNoiseMode, setActiveNoiseMode] = useState<NoiseSuppressionMode>("rnnoise");
+  const [activeMicLabel, setActiveMicLabel] = useState("");
+  const [micFellBack, setMicFellBack] = useState(false);
+  const [monitorSelf, setMonitorSelf] = useState(false);
   const [bindingKey, setBindingKey] = useState(false);
   const [diag, setDiag] = useState<NetworkDiagnostics | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [seedVersion, setSeedVersion] = useState(appVersion);
   const [seedNotes, setSeedNotes] = useState("");
-  const micTestRef = useRef<{ stream: MediaStream; pipeline: VoicePipeline; raf: number } | null>(null);
+  const micTestRef = useRef<{
+    stream: MediaStream;
+    pipeline: VoicePipeline;
+    monitorEl: HTMLAudioElement;
+    raf: number;
+  } | null>(null);
 
   useEffect(() => {
     if (micTestRef.current) {
@@ -117,6 +125,21 @@ export function SettingsModal({
       micTestRef.current.pipeline.setGate(draft.vadThreshold, draft.inputMode !== "ptt");
     }
   }, [draft.vadThreshold, draft.inputMode]);
+
+  useEffect(() => {
+    if (micTestRef.current) {
+      const el = micTestRef.current.monitorEl;
+      el.muted = !monitorSelf;
+      if (monitorSelf) {
+        if (draft.speakerDeviceId && "setSinkId" in el) {
+          (el as unknown as { setSinkId: (id: string) => Promise<void> })
+            .setSinkId(draft.speakerDeviceId)
+            .catch(() => {});
+        }
+        el.play().catch(() => {});
+      }
+    }
+  }, [monitorSelf, draft.speakerDeviceId]);
 
   const loadAudioDevices = async (requestPermission = false) => {
     if (!navigator.mediaDevices?.enumerateDevices) {
@@ -171,13 +194,26 @@ export function SettingsModal({
     };
   }, []);
 
+  const stopMicTest = () => {
+    if (micTestRef.current) {
+      cancelAnimationFrame(micTestRef.current.raf);
+      micTestRef.current.monitorEl.pause();
+      micTestRef.current.monitorEl.srcObject = null;
+      micTestRef.current.monitorEl.remove();
+      micTestRef.current.pipeline.destroy();
+      micTestRef.current.stream.getTracks().forEach((t) => t.stop());
+      micTestRef.current = null;
+    }
+    setTestingMic(false);
+    setMicLevel(0);
+    setGateOpen(false);
+    setActiveMicLabel("");
+    setMicFellBack(false);
+  };
+
   useEffect(() => {
     return () => {
-      if (micTestRef.current) {
-        cancelAnimationFrame(micTestRef.current.raf);
-        micTestRef.current.pipeline.destroy();
-        micTestRef.current.stream.getTracks().forEach((t) => t.stop());
-      }
+      stopMicTest();
     };
   }, []);
 
@@ -211,35 +247,42 @@ export function SettingsModal({
     }
   }, [tab]);
 
-  const toggleMicTest = async () => {
-    if (testingMic) {
-      if (micTestRef.current) {
-        cancelAnimationFrame(micTestRef.current.raf);
-        micTestRef.current.pipeline.destroy();
-        micTestRef.current.stream.getTracks().forEach((t) => t.stop());
-        micTestRef.current = null;
-      }
-      setTestingMic(false);
-      setMicLevel(0);
-      setGateOpen(false);
-      return;
-    }
+  const startMicTest = async (overrideDraft = draft) => {
+    stopMicTest();
     try {
-      const requestedMode = resolveNoiseMode(draft.noiseSuppressionMode, draft.noiseSuppression);
-      const constraints = audioConstraintsForMode(requestedMode, {
-        micDeviceId: draft.micDeviceId,
-        echoCancellation: draft.echoCancellation,
-        autoGainControl: draft.autoGainControl,
+      const requestedMode = resolveNoiseMode(overrideDraft.noiseSuppressionMode, overrideDraft.noiseSuppression);
+      const micRes = await openMicStream(requestedMode, {
+        micDeviceId: overrideDraft.micDeviceId,
+        echoCancellation: overrideDraft.echoCancellation,
+        autoGainControl: overrideDraft.autoGainControl,
       });
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
-      const pipeline = await createVoicePipeline(stream, {
+      setActiveMicLabel(micRes.actualLabel);
+      setMicFellBack(micRes.fellBack);
+      if (micRes.fellBack) {
+        onToast(`Выбранный микрофон недоступен — открыт «${micRes.actualLabel}»`, "warn");
+      }
+      const pipeline = await createVoicePipeline(micRes.stream, {
         noiseSuppressionMode: requestedMode,
-        micGain: draft.micGain ?? 1.0,
-        vadThreshold: draft.vadThreshold,
-        gateEnabled: draft.inputMode !== "ptt",
+        micGain: overrideDraft.micGain ?? 1.0,
+        vadThreshold: overrideDraft.vadThreshold,
+        gateEnabled: overrideDraft.inputMode !== "ptt",
         onGateChange: (open) => setGateOpen(open),
       });
       setActiveNoiseMode(pipeline.activeMode);
+
+      const monitorEl = document.createElement("audio");
+      monitorEl.autoplay = true;
+      monitorEl.srcObject = pipeline.outputStream;
+      monitorEl.muted = !monitorSelf;
+      monitorEl.style.display = "none";
+      document.body.appendChild(monitorEl);
+      if (overrideDraft.speakerDeviceId && "setSinkId" in monitorEl) {
+        (monitorEl as unknown as { setSinkId: (id: string) => Promise<void> })
+          .setSinkId(overrideDraft.speakerDeviceId)
+          .catch(() => {});
+      }
+      if (monitorSelf) monitorEl.play().catch(() => {});
+
       const data = new Uint8Array(pipeline.preGateAnalyser.frequencyBinCount);
       const loop = () => {
         if (pipeline.ctx.state === "suspended") pipeline.ctx.resume().catch(() => {});
@@ -255,13 +298,21 @@ export function SettingsModal({
           micTestRef.current.raf = requestAnimationFrame(loop);
         }
       };
-      micTestRef.current = { stream, pipeline, raf: 0 };
+      micTestRef.current = { stream: micRes.stream, pipeline, monitorEl, raf: 0 };
       micTestRef.current.raf = requestAnimationFrame(loop);
       setTestingMic(true);
       loadAudioDevices(false);
     } catch (e) {
       onToast(`Не удалось открыть микрофон: ${String(e)}`, "error");
     }
+  };
+
+  const toggleMicTest = async () => {
+    if (testingMic) {
+      stopMicTest();
+      return;
+    }
+    await startMicTest(draft);
   };
 
   const handleSave = async () => {
@@ -426,7 +477,11 @@ export function SettingsModal({
                   <select
                     className="select"
                     value={draft.micDeviceId}
-                    onChange={(e) => setDraft({ ...draft, micDeviceId: e.target.value })}
+                    onChange={(e) => {
+                      const next = { ...draft, micDeviceId: e.target.value };
+                      setDraft(next);
+                      if (testingMic) startMicTest(next);
+                    }}
                   >
                     <option value="">По умолчанию (как в Windows)</option>
                     {mics.map((m, i) => (
@@ -435,6 +490,11 @@ export function SettingsModal({
                       </option>
                     ))}
                   </select>
+                  {testingMic && activeMicLabel && (
+                    <span style={{ fontSize: 11.5, color: micFellBack ? "#f27a7d" : "var(--green)" }}>
+                      {micFellBack ? `⚠ Не открылся выбранный — работает: ${activeMicLabel}` : `Открыт: ${activeMicLabel}`}
+                    </span>
+                  )}
                 </div>
 
                 <div className="field">
@@ -459,11 +519,21 @@ export function SettingsModal({
                 </div>
 
                 <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <strong>Проверка микрофона</strong>
-                    <button className={`btn ${testingMic ? "btn-danger" : "btn-secondary"}`} style={{ padding: "5px 12px", fontSize: 12.5 }} onClick={toggleMicTest}>
-                      {testingMic ? "Остановить" : "Проверить"}
-                    </button>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        className={`btn ${monitorSelf ? "btn-primary" : "btn-secondary"}`}
+                        style={{ padding: "5px 10px", fontSize: 12 }}
+                        onClick={() => setMonitorSelf((v) => !v)}
+                        title="Включает прослушивание вашего голоса после шумодава и усиления"
+                      >
+                        {monitorSelf ? "Слышу себя: ВКЛ" : "Слышать себя"}
+                      </button>
+                      <button className={`btn ${testingMic ? "btn-danger" : "btn-secondary"}`} style={{ padding: "5px 12px", fontSize: 12.5 }} onClick={toggleMicTest}>
+                        {testingMic ? "Остановить" : "Проверить"}
+                      </button>
+                    </div>
                   </div>
                   <div className="mic-meter">
                     <div
