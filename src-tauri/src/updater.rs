@@ -261,6 +261,19 @@ pub async fn download_github_update<F>(
 where
     F: Fn(u64, u64) + Send + Sync,
 {
+    if !url.starts_with("https://github.com/")
+        && !url.starts_with("https://objects.githubusercontent.com/")
+    {
+        return Err(anyhow!(
+            "Недопустимый источник обновления (ожидается github.com)"
+        ));
+    }
+
+    let expected_clean = expected_sha256
+        .map(|s| s.trim())
+        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| anyhow!("Отсутствует контрольная сумма SHA-256 для обновления"))?;
+
     let client = reqwest::Client::builder()
         .user_agent(format!("MyDiscord/{APP_VERSION}"))
         .timeout(std::time::Duration::from_secs(300))
@@ -295,15 +308,15 @@ where
     drop(file);
 
     let actual_sha = hex::encode(hasher.finalize());
-    if let Some(expected) = expected_sha256 {
-        if !expected.is_empty() && !actual_sha.eq_ignore_ascii_case(expected) {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(anyhow!(
-                "Контрольная сумма файла не совпала (файл повреждён)"
-            ));
-        }
+    if !actual_sha.eq_ignore_ascii_case(expected_clean) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(anyhow!(
+            "Контрольная сумма файла не совпала (файл повреждён)"
+        ));
     }
 
+    // Windows rename fails if dest already exists
+    let _ = tokio::fs::remove_file(&dest).await;
     tokio::fs::rename(&tmp, &dest).await?;
     let _ = save_downloaded_update_metadata(&storage, &dest, version, &actual_sha, notes);
     Ok(dest)

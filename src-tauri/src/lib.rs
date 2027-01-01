@@ -1142,6 +1142,8 @@ async fn finish_incoming_file(
         return Err("Контрольная сумма файла не совпала".to_string());
     }
 
+    // Windows rename fails if destination already exists
+    let _ = std::fs::remove_file(&tr.dest_path);
     std::fs::rename(&tr.tmp_path, &tr.dest_path).map_err(|e| e.to_string())?;
 
     if tr.is_update {
@@ -1442,6 +1444,17 @@ async fn register_local_update_installer(
 }
 
 #[tauri::command]
+async fn reset_peer_pubkey(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+) -> Result<(), String> {
+    state
+        .storage
+        .clear_peer_pubkey(&peer_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn block_peer(
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
@@ -1619,6 +1632,7 @@ pub fn run() {
             check_for_updates,
             download_and_install_github_update,
             register_local_update_installer,
+            reset_peer_pubkey,
             block_peer,
             unblock_peer,
             list_blocked_peers,

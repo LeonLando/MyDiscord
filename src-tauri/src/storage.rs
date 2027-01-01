@@ -348,6 +348,12 @@ impl Storage {
         }
     }
 
+    pub fn clear_peer_pubkey(&self, peer_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM peer_pubkeys WHERE peer_id = ?1", params![peer_id])?;
+        Ok(())
+    }
+
     pub fn is_path_inside_storage(&self, target: &Path) -> bool {
         let Ok(canon_target) = std::fs::canonicalize(target) else {
             return false;

@@ -687,6 +687,26 @@ export function SettingsModal({
                     invoke("set_overlay_visible", { visible: v }).catch(() => {});
                   }}
                 />
+                {(() => {
+                  const binds = [
+                    draft.inputMode === "ptt" && draft.pttKey ? { label: "PTT", key: draft.pttKey } : null,
+                    draft.globalMuteKey ? { label: "Mute", key: draft.globalMuteKey } : null,
+                    draft.globalDeafenKey ? { label: "Deafen", key: draft.globalDeafenKey } : null,
+                  ].filter(Boolean) as Array<{ label: string; key: string }>;
+                  const seen = new Map<string, string>();
+                  const conflicts: string[] = [];
+                  for (const b of binds) {
+                    const prev = seen.get(b.key);
+                    if (prev) conflicts.push(`${prev} и ${b.label} (${b.key})`);
+                    else seen.set(b.key, b.label);
+                  }
+                  if (conflicts.length === 0) return null;
+                  return (
+                    <div className="info-box" style={{ borderColor: "var(--yellow)", color: "#f9d678", fontSize: 12 }}>
+                      Конфликт клавиш: {conflicts.join(", ")} — лучше назначить разные кнопки.
+                    </div>
+                  );
+                })()}
 
                 <div className="field">
                   <label>Шумоподавление</label>
@@ -981,6 +1001,30 @@ export function SettingsModal({
                   checked={!!draft.requireSignedSignals}
                   onChange={(v) => setDraft({ ...draft, requireSignedSignals: v })}
                 />
+
+                {peers.length > 0 && (
+                  <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <strong>Ключи подписи друзей (Ed25519 TOFU)</strong>
+                    <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      Если друг перенёс профиль на новый ПК без ключа и не подключается — сбросьте его пин здесь.
+                    </span>
+                    {peers.map((p) => (
+                      <div key={p.peerId} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span style={{ fontSize: 12.5 }}>{p.name} <span style={{ color: "var(--text-muted)", fontSize: 11 }}>({p.peerId.slice(0, 8)}...)</span></span>
+                        <button
+                          className="btn btn-secondary"
+                          style={{ padding: "3px 9px", fontSize: 11.5 }}
+                          onClick={async () => {
+                            await invoke("reset_peer_pubkey", { peerId: p.peerId }).catch(() => {});
+                            onToast(`Ключ подписи для «${p.name}» сброшен`, "info");
+                          }}
+                        >
+                          Сбросить ключ
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   <strong>Сбросить код приглашения (если код утёк)</strong>

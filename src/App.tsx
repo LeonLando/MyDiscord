@@ -146,6 +146,8 @@ export default function App() {
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const sendingMsgRef = useRef(false);
   const autoImageTriedRef = useRef<Set<string>>(new Set());
   const settingsRef = useRef<AppSettings | null>(null);
   settingsRef.current = settings;
@@ -458,6 +460,19 @@ export default function App() {
     };
   }, [handleCheckUpdates, pushToast]);
 
+  // Ctrl+F focuses chat search bar
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   // Auto-scroll to bottom on new messages (only when not searching)
   useEffect(() => {
     if (!searchQuery.trim()) {
@@ -604,7 +619,8 @@ export default function App() {
 
   const handleSendMessage = async () => {
     const text = composerText.trim();
-    if (!text && pendingFiles.length === 0) return;
+    if ((!text && pendingFiles.length === 0) || sendingMsgRef.current) return;
+    sendingMsgRef.current = true;
     try {
       const msg = await invoke<ChatMessage>("send_message", {
         content: text,
@@ -616,9 +632,14 @@ export default function App() {
       setComposerText("");
       setPendingFiles([]);
       setReplyTo(null);
-      composerRef.current?.focus();
+      if (composerRef.current) {
+        composerRef.current.style.height = "auto";
+        composerRef.current.focus();
+      }
     } catch (e) {
       pushToast(`Не удалось отправить: ${String(e)}`, "error");
+    } finally {
+      sendingMsgRef.current = false;
     }
   };
 
@@ -1527,8 +1548,9 @@ export default function App() {
             <div className="search-box">
               <Search size={14} className="search-icon-left" />
               <input
+                ref={searchInputRef}
                 className="search-input"
-                placeholder="Поиск по чату..."
+                placeholder="Поиск по чату... (Ctrl+F)"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -1808,6 +1830,8 @@ export default function App() {
               value={composerText}
               onChange={(e) => {
                 setComposerText(e.target.value);
+                e.currentTarget.style.height = "auto";
+                e.currentTarget.style.height = `${Math.min(120, e.currentTarget.scrollHeight)}px`;
                 const now = Date.now();
                 if (now - lastTypingSentRef.current > 2000 && e.target.value.trim()) {
                   lastTypingSentRef.current = now;
