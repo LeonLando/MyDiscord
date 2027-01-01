@@ -38,6 +38,7 @@ export interface AppSettings {
   inputMode: "vad" | "ptt" | string;
   pttKey: string;
   vadThreshold: number;
+  micGain?: number;
   peerVolumes: Record<string, number>;
 
   screenResolution: "720p" | "1080p" | "source" | string;

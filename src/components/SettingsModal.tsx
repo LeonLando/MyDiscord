@@ -95,7 +95,15 @@ export function SettingsModal({
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [seedVersion, setSeedVersion] = useState(appVersion);
   const [seedNotes, setSeedNotes] = useState("");
-  const micTestRef = useRef<{ stream: MediaStream; ctx: AudioContext; raf: number } | null>(null);
+  const micTestRef = useRef<{ stream: MediaStream; ctx: AudioContext; gain: GainNode; raf: number } | null>(null);
+  const draftMicGainRef = useRef(settings.micGain ?? 1.0);
+  draftMicGainRef.current = draft.micGain ?? 1.0;
+
+  useEffect(() => {
+    if (micTestRef.current) {
+      micTestRef.current.gain.gain.value = Math.min(4, Math.max(0.5, draft.micGain ?? 1.0));
+    }
+  }, [draft.micGain]);
 
   const loadAudioDevices = async (requestPermission = false) => {
     if (!navigator.mediaDevices?.enumerateDevices) {
@@ -213,9 +221,12 @@ export function SettingsModal({
       const ctx = new AudioContext();
       ctx.resume().catch(() => {});
       const src = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      gain.gain.value = Math.min(4, Math.max(0.5, draftMicGainRef.current));
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
-      src.connect(analyser);
+      src.connect(gain);
+      gain.connect(analyser);
       const data = new Uint8Array(analyser.frequencyBinCount);
       const loop = () => {
         if (ctx.state === "suspended") ctx.resume().catch(() => {});
@@ -231,7 +242,7 @@ export function SettingsModal({
           micTestRef.current.raf = requestAnimationFrame(loop);
         }
       };
-      micTestRef.current = { stream, ctx, raf: 0 };
+      micTestRef.current = { stream, ctx, gain, raf: 0 };
       micTestRef.current.raf = requestAnimationFrame(loop);
       setTestingMic(true);
       loadAudioDevices(false);
@@ -454,6 +465,26 @@ export function SettingsModal({
                       style={{ left: `${Math.min(98, Math.round(draft.vadThreshold * 600))}%` }}
                     />
                   </div>
+                  <div className="field" style={{ gap: 4 }}>
+                    <label style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
+                      <span>Усиление микрофона (если друзья слышат тихо)</span>
+                      <span>{Math.round((draft.micGain ?? 1.0) * 100)}%</span>
+                    </label>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={4.0}
+                      step={0.1}
+                      value={draft.micGain ?? 1.0}
+                      onChange={(e) => setDraft({ ...draft, micGain: parseFloat(e.target.value) })}
+                      style={{ accentColor: "#23a55a" }}
+                    />
+                  </div>
+                  {testingMic && micLevel > 0.001 && micLevel < 0.015 && (draft.micGain ?? 1.0) < 2.0 && (
+                    <span style={{ fontSize: 11.5, color: "#f9d678" }}>
+                      Сигнал микрофона тихий ({micLevel.toFixed(3)}) — попробуйте поднять усиление до 200–350%.
+                    </span>
+                  )}
                   <div className="field" style={{ gap: 4 }}>
                     <label style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
                       <span>Порог срабатывания голоса (индикатор зелёного кружка)</span>

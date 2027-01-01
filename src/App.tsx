@@ -135,6 +135,7 @@ export default function App() {
       inputMode: "vad",
       pttKey: "KeyV",
       vadThreshold: 0.06,
+      micGain: 1.0,
       peerVolumes: {},
       screenResolution: "1080p",
       screenFps: 30,

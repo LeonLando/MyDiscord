@@ -26,6 +26,8 @@ export interface PeerTrafficSnapshot {
   audioPacketsRecv: number;
   audioPacketsLost: number;
   audioLevel: number;
+  audioDir: string;
+  appVersion: string;
   videoBytesSent: number;
   videoBytesRecv: number;
   dcBytesSent: number;
@@ -41,6 +43,9 @@ export interface RoomTrafficSnapshot {
   coordinatorName: string;
   localPeerId: string;
   localName: string;
+  localInVoice: boolean;
+  localMicLevel: number;
+  localMicGain: number;
   peers: PeerTrafficSnapshot[];
 }
 
@@ -102,17 +107,17 @@ export function NetworkMonitorModal({
     if (!snap) return;
     const lines: string[] = [
       `MyDiscord Сеть и обмен`,
-      `Вы: ${snap.localName} (${snap.localPeerId.slice(0, 8)})`,
+      `Вы: ${snap.localName} (${snap.localPeerId.slice(0, 8)}) | в голосе: ${snap.localInVoice ? "да" : "нет"} | микрофон: level=${snap.localMicLevel.toFixed(4)} усиление=${Math.round(snap.localMicGain * 100)}%`,
       `Сигналинг: ${snap.signalingOnline ? "подключён" : "нет"} (${relayUrl})`,
       `Координатор комнаты: ${snap.coordinatorName}`,
       ``,
     ];
     for (const p of snap.peers) {
       lines.push(
-        `• ${p.name}: ${p.connected ? "В СЕТИ" : "ОФЛАЙН"} | kind=${p.connectionKind} | ping=${p.rttMs ?? "-"}мс`
+        `• ${p.name} (v${p.appVersion || "?"}): ${p.connected ? "В СЕТИ" : "ОФЛАЙН"} | kind=${p.connectionKind} | ping=${p.rttMs ?? "-"}мс | voice=${p.inVoice ? "да" : "нет"}`
       );
       lines.push(
-        `  ICE=${p.iceState} PC=${p.pcState} SIG=${p.sigState} | chat=${p.chatDcState} files=${p.filesDcState}`
+        `  ICE=${p.iceState} PC=${p.pcState} SIG=${p.sigState} | audioDir=${p.audioDir} | chat=${p.chatDcState} files=${p.filesDcState}`
       );
       lines.push(
         `  Пара: ${p.localPairType || "-"} (${p.localAddr || "-"}) <-> ${p.remotePairType || "-"} (${p.remoteAddr || "-"}) | кандидаты: ${p.offerCandidates || "-"}`
@@ -253,12 +258,12 @@ export function NetworkMonitorModal({
                       </div>
                     </div>
                     <div>
-                      <div style={{ color: "var(--text-muted)", fontSize: 11 }}>Голос (RTP)</div>
+                      <div style={{ color: "var(--text-muted)", fontSize: 11 }}>Голос (RTP) · {p.audioDir}</div>
                       <div>
                         ↑{formatFileSize(p.audioBytesSent)} / ↓{formatFileSize(p.audioBytesRecv)}
                       </div>
                       <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                        пак ↓{p.audioPacketsRecv} · потерь {p.audioPacketsLost}
+                        пак ↓{p.audioPacketsRecv} · потерь {p.audioPacketsLost} · lvl {p.audioLevel.toFixed(3)}
                       </div>
                     </div>
                     <div>
@@ -275,7 +280,19 @@ export function NetworkMonitorModal({
                   <div style={{ fontSize: 11.5, color: "var(--text-subtle)", fontFamily: "Consolas, monospace" }}>
                     Путь: {p.localPairType || "—"} ({p.localAddr || "—"}) ↔ {p.remotePairType || "—"} ({p.remoteAddr || "—"})
                     {p.offerCandidates ? ` | кандидаты: ${p.offerCandidates}` : ""}
+                    {p.appVersion ? ` | v${p.appVersion}` : ""}
                   </div>
+
+                  {snap.localInVoice && p.connected && p.audioBytesSent === 0 && (
+                    <div style={{ fontSize: 11.5, color: "#f0b232" }}>
+                      Ваш голос пока не уходит к {p.name} (0 Б отправлено, направление: {p.audioDir}).
+                    </div>
+                  )}
+                  {snap.localInVoice && p.connected && p.inVoice && p.audioBytesRecv === 0 && (
+                    <div style={{ fontSize: 11.5, color: "#f0b232" }}>
+                      Нет входящего голоса от {p.name} (0 Б получено).
+                    </div>
+                  )}
 
                   {p.lastError && (
                     <div style={{ fontSize: 11.5, color: "#f27a7d" }}>Причина: {p.lastError}</div>

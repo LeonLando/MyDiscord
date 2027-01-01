@@ -53,7 +53,8 @@ pub struct AppSettings {
     pub auto_gain_control: bool,
     pub input_mode: String, // "vad" | "ptt"
     pub ptt_key: String,    // e.g. "Space", "KeyV", "ControlLeft"
-    pub vad_threshold: f32, // 0.01..0.5
+    pub vad_threshold: f32, // 0.001..0.15
+    pub mic_gain: f32,      // 0.5..4.0 (1.0 = 100%)
     pub peer_volumes: HashMap<String, f32>, // peer_id -> 0.0..2.0
 
     // Video / Screen share
@@ -97,6 +98,7 @@ impl Default for AppSettings {
             input_mode: "vad".to_string(),
             ptt_key: "KeyV".to_string(),
             vad_threshold: 0.06,
+            mic_gain: 1.0,
             peer_volumes: HashMap::new(),
 
             screen_resolution: "1080p".to_string(),
