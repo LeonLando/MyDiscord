@@ -460,10 +460,16 @@ export function useMesh({
       const name = entry.name;
       if (entry.iceRestartTimer) window.clearTimeout(entry.iceRestartTimer);
       try {
-        entry.chatDc?.close();
+        if (entry.chatDc) {
+          entry.chatDc.onclose = null;
+          entry.chatDc.close();
+        }
       } catch {}
       try {
-        entry.filesDc?.close();
+        if (entry.filesDc) {
+          entry.filesDc.onclose = null;
+          entry.filesDc.close();
+        }
       } catch {}
       try {
         entry.pc.close();
@@ -1079,6 +1085,10 @@ export function useMesh({
           return;
         }
 
+        if (desc.type === "answer" && pc.signalingState !== "have-local-offer") {
+          netLog(`Пропущен дубликат/устаревший SDP answer от ${entry.name} (sig=${pc.signalingState})`);
+          return;
+        }
         entry.isSettingRemoteAnswerPending = desc.type === "answer";
         await pc.setRemoteDescription(desc);
         entry.isSettingRemoteAnswerPending = false;
@@ -1170,6 +1180,7 @@ export function useMesh({
       pc.onnegotiationneeded = async () => {
         // Initial connection offer is handled explicitly with bundled ICE over signaling
         if (!entry.chatDc || entry.chatDc.readyState !== "open") return;
+        if (entry.makingOffer) return;
         if (
           pc.iceConnectionState === "failed" ||
           pc.iceConnectionState === "disconnected" ||
@@ -1283,7 +1294,7 @@ export function useMesh({
           } else if (!entry.iceRestartTimer) {
             entry.connectionKind = "reconnecting";
             syncPeersUI();
-            // If still disconnected after 4s, the peer likely restarted/reloaded -> destroy zombie PC and re-announce!
+            // If still disconnected after 5s, the peer likely restarted/reloaded -> destroy zombie PC and re-announce!
             entry.iceRestartTimer = window.setTimeout(() => {
               entry.iceRestartTimer = undefined;
               if (
@@ -1295,7 +1306,7 @@ export function useMesh({
                 destroyPeerEntry(peerId, false);
                 sendAnnounce(peerId, "announce");
               }
-            }, 4000);
+            }, 5000);
           }
         }
       };
@@ -1330,7 +1341,7 @@ export function useMesh({
           pcs === "failed" ||
           pcs === "closed";
         const age = Date.now() - (existing.offerStartedAt || 0);
-        if (!isDead && age < 6000) {
+        if (!isDead && age < 12000) {
           return;
         }
       }
@@ -1532,7 +1543,7 @@ export function useMesh({
         const recentlyConnecting =
           !!existing &&
           !isDeadZombie &&
-          Date.now() - (existing.offerStartedAt || 0) < 5000;
+          Date.now() - (existing.offerStartedAt || 0) < 12000;
 
         netLog(`Получен WebRTC Offer от ${name}`);
         // Always replace dead/disconnected zombie PCs immediately!
@@ -1628,6 +1639,44 @@ export function useMesh({
       announcedRoomRef.current = roomId;
       sendAnnounce(null, "announce");
     }
+  }, [signalingOnline, roomId, profile?.id, sendAnnounce]);
+
+  // Self-healing periodic retry with exponential backoff:
+  // Recovers missed WebRTC Offers during brief ntfy.sh SSE blips (15s x3),
+  // then backs off (45s -> 120s -> 300s) so truly offline peers never hit ntfy.sh rate limits!
+  useEffect(() => {
+    if (!signalingOnline || !roomId || !profile?.id) return;
+    let lastRetryAt = Date.now();
+    let retryStep = 0;
+    const delays = [15_000, 15_000, 15_000, 45_000, 120_000, 300_000];
+    const id = window.setInterval(() => {
+      if (waitingApprovalRef.current) return;
+      const now = Date.now();
+      const offlinePeers = Array.from(knownPeersRef.current.values()).filter((kp) => {
+        if (kp.peerId === localPeerIdRef.current) return false;
+        if (pendingRef.current.has(kp.peerId)) return false;
+        const entry = entriesRef.current.get(kp.peerId);
+        if (isEntryHealthy(entry)) return false;
+        if (entry && entry.offerStartedAt && now - entry.offerStartedAt < 12_000) {
+          const ice = entry.pc.iceConnectionState;
+          if (ice !== "failed" && ice !== "disconnected" && ice !== "closed") return false;
+        }
+        return true;
+      });
+      if (offlinePeers.length === 0) {
+        retryStep = 0;
+        return;
+      }
+      const waitMs = delays[Math.min(retryStep, delays.length - 1)];
+      if (now - lastRetryAt >= waitMs) {
+        lastRetryAt = now;
+        retryStep = Math.min(retryStep + 1, delays.length - 1);
+        for (const kp of offlinePeers) {
+          sendAnnounce(kp.peerId, "announce");
+        }
+      }
+    }, 5000);
+    return () => window.clearInterval(id);
   }, [signalingOnline, roomId, profile?.id, sendAnnounce]);
 
   // Ping loop over direct WebRTC DataChannel (zero ntfy traffic!)
@@ -2343,22 +2392,24 @@ export function useMesh({
                 !t.sender.track
             );
           if (reusable) {
-            reusable.direction = "sendrecv";
-            await reusable.sender.replaceTrack(track).catch(() => {
-              entry.pc.addTrack(track, stream);
-            });
-            // Explicitly renegotiate because replaceTrack alone does not fire negotiationneeded
-            if (entry.chatDc?.readyState === "open" && entry.pc.signalingState === "stable") {
-              entry.makingOffer = true;
-              try {
+            // Set makingOffer BEFORE mutating direction so onnegotiationneeded does not fire a duplicate offer!
+            const canNegotiate =
+              entry.chatDc?.readyState === "open" && entry.pc.signalingState === "stable";
+            if (canNegotiate) entry.makingOffer = true;
+            try {
+              reusable.direction = "sendrecv";
+              await reusable.sender.replaceTrack(track).catch(() => {
+                entry.pc.addTrack(track, stream);
+              });
+              if (canNegotiate) {
                 await entry.pc.setLocalDescription();
                 sendOverChatDc(entry, { type: "rtc_desc", description: tuneDesc(entry.pc.localDescription) });
                 netLog(`Отправлен SDP offer (голос, reuse) → ${entry.name}`);
-              } catch (err) {
-                netLog(`Ошибка ренегоциации (reuse) с ${entry.name}: ${String(err)}`);
-              } finally {
-                entry.makingOffer = false;
               }
+            } catch (err) {
+              netLog(`Ошибка ренегоциации (reuse) с ${entry.name}: ${String(err)}`);
+            } finally {
+              if (canNegotiate) entry.makingOffer = false;
             }
           } else {
             entry.pc.addTrack(track, stream);

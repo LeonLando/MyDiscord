@@ -248,6 +248,7 @@ impl SignalingClient {
         let http = reqwest::Client::builder()
             .user_agent(format!("MyDiscord/{APP_VERSION}"))
             .connect_timeout(std::time::Duration::from_secs(10))
+            .tcp_keepalive(std::time::Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -316,7 +317,7 @@ impl SignalingClient {
     }
 
     async fn listen_loop(self: Arc<Self>) {
-        // Use ?since=15s so messages sent during a brief SSE blip are not dropped (deduped by seen_ids)
+        // Use ?since=45s so messages sent during a brief SSE blip are not dropped (deduped by seen_ids)
         let mut url_idx = 0usize;
         let mut consecutive_failures = 0u32;
         let mut backoff_secs = 2u64;
@@ -332,7 +333,7 @@ impl SignalingClient {
         while !self.shutdown.load(Ordering::Relaxed) {
             let cur_base = self.backup_urls[url_idx % self.backup_urls.len()].clone();
             *self.active_url.write().await = cur_base.clone();
-            let url = format!("{}/{}/json?since=15s", cur_base, self.topic);
+            let url = format!("{}/{}/json?since=45s", cur_base, self.topic);
             let req = self.http.get(&url).send().await;
 
             match req {
@@ -351,9 +352,9 @@ impl SignalingClient {
                     let mut stream = resp.bytes_stream();
                     let mut buf = String::new();
                     while !self.shutdown.load(Ordering::Relaxed) {
-                        // ntfy sends keepalive every ~45s; reconnect only if truly silent > 90s
+                        // ntfy sends keepalive every ~45s; reconnect quickly if silent > 58s
                         let next_item =
-                            tokio::time::timeout(std::time::Duration::from_secs(90), stream.next())
+                            tokio::time::timeout(std::time::Duration::from_secs(58), stream.next())
                                 .await;
                         match next_item {
                             Ok(Some(Ok(chunk))) => {
@@ -377,7 +378,18 @@ impl SignalingClient {
                                     }
                                 }
                             }
-                            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+                            Ok(Some(Err(e))) => {
+                                self.log_event(format!("Сигналинг: разрыв потока ({e})")).await;
+                                break;
+                            }
+                            Ok(None) => {
+                                self.log_event("Сигналинг: поток закрыт сервером, переподключение...").await;
+                                break;
+                            }
+                            Err(_) => {
+                                self.log_event("Сигналинг: таймаут тишины 58с, переподключение...").await;
+                                break;
+                            }
                         }
                     }
                     self.connected.store(false, Ordering::Relaxed);
@@ -445,7 +457,19 @@ impl SignalingClient {
 
         // Replay protection: drop envelopes older than 5 minutes (or > 5 minutes in the future)
         let now = chrono::Utc::now().timestamp_millis();
-        if (now - env.ts).abs() > 5 * 60 * 1000 {
+        let skew_ms = (now - env.ts).abs();
+        if skew_ms > 5 * 60 * 1000 {
+            self.log_event(format!(
+                "Пропущен сигнал {} от {} (рассинхрон часов {}с)",
+                env.kind,
+                &env.from_peer_id[..8.min(env.from_peer_id.len())],
+                skew_ms / 1000
+            ))
+            .await;
+            return;
+        }
+        // Do not replay stale "leave" frames fetched via ?since=45s after a quick reconnect/restart
+        if env.kind == "leave" && now - env.ts > 10_000 {
             return;
         }
 
@@ -662,5 +686,64 @@ mod tests {
         let mut spoofed = env.clone();
         spoofed.from_peer_id = "victim".to_string();
         assert!(verify_envelope_signature(&spoofed).is_err());
+    }
+
+    #[test]
+    fn signed_rtc_offer_fits_under_ntfy_limit() {
+        let r = sample_room("secret_one_123456");
+        let k = derive_room_key(&r);
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let mut sdp = String::from(
+            "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\n",
+        );
+        for i in 0..12 {
+            sdp.push_str(&format!(
+                "a=candidate:{i} 1 udp 2122260223 192.168.1.{i} {p} typ host generation 0 network-id 1 network-cost 10\r\n",
+                p = 50000 + i
+            ));
+        }
+        for i in 0..3 {
+            sdp.push_str(&format!(
+                "a=candidate:{} 1 udp 1686052607 95.161.22.{i} {p} typ srflx raddr 192.168.1.{i} rport {rp} generation 0\r\n",
+                12 + i,
+                p = 40000 + i,
+                rp = 50000 + i
+            ));
+        }
+        sdp.push_str("a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n");
+        let mut env = SignalingEnvelope {
+            id: uuid::Uuid::new_v4().to_string(),
+            room_id: r.room_id.clone(),
+            from_peer_id: "474030b6-1234-5678-9abc-def012345678".to_string(),
+            to_peer_id: Some("c7972b36-1234-5678-9abc-def012345678".to_string()),
+            kind: "rtc_offer".to_string(),
+            payload: serde_json::json!({
+                "offerId": "1798819900000-abcdef",
+                "description": { "type": "offer", "sdp": sdp },
+                "meta": {
+                    "peerId": "474030b6-1234-5678-9abc-def012345678",
+                    "name": "Женя",
+                    "color": "#5865F2",
+                    "appVersion": "0.4.3",
+                    "inVoice": true,
+                    "muted": false,
+                    "deafened": false,
+                    "screenSharing": false
+                }
+            }),
+            ts: 1798819900000,
+            pub_key: Some(pk_hex),
+            sig: None,
+        };
+        let sig = sk.sign(&envelope_sign_bytes(&env));
+        env.sig = Some(hex::encode(sig.to_bytes()));
+        let json = serde_json::to_vec(&env).unwrap();
+        let enc = encrypt_payload(&k, &json).unwrap();
+        assert!(
+            enc.len() <= 4000,
+            "Signed rtc_offer exceeds 4000 bytes: {}",
+            enc.len()
+        );
     }
 }
