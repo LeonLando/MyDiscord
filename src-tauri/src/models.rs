@@ -96,6 +96,12 @@ pub struct AppSettings {
     pub sound_effects: bool,
     pub close_to_tray: bool,
     pub show_overlay: bool,
+
+    // Storage & Cache
+    pub cache_max_mb: u64,               // 0 = unlimited, default 1024 MB
+    pub cache_max_days: u32,             // 0 = unlimited, default 30 days
+    pub auto_compress_images: bool,      // compress pasted/sent screenshots
+    pub auto_download_image_max_mb: u32, // auto-load inline photos up to N MB
 }
 
 impl Default for AppSettings {
@@ -149,6 +155,11 @@ impl Default for AppSettings {
             sound_effects: true,
             close_to_tray: true,
             show_overlay: false,
+
+            cache_max_mb: 1024,
+            cache_max_days: 30,
+            auto_compress_images: true,
+            auto_download_image_max_mb: 8,
         }
     }
 }
@@ -166,6 +177,19 @@ pub struct AttachmentInfo {
     pub local_path: Option<String>,
     pub is_image: bool,
     pub download_progress: Option<f32>,
+    #[serde(default)]
+    pub keep_forever: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStats {
+    pub files_bytes: u64,
+    pub files_count: usize,
+    pub protected_bytes: u64,
+    pub protected_count: usize,
+    pub updates_bytes: u64,
+    pub updates_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

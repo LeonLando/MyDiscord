@@ -569,7 +569,22 @@ export function useMesh({
   const handleFileRequest = useCallback(async (entry: PeerConnEntry, msg: any) => {
     const dc = entry.filesDc;
     if (!dc || dc.readyState !== "open") return;
-      const { transferId, kind, id, offset: reqOffset } = msg;
+    if (settingsRef.current.requireApproval) {
+      const trusted = await invoke<boolean>("is_peer_trusted", { peerId: entry.peerId }).catch(
+        () => false
+      );
+      if (!trusted) {
+        dc.send(
+          JSON.stringify({
+            type: "file_err",
+            transferId: msg.transferId,
+            error: "Доступ к файлам закрыт до одобрения",
+          })
+        );
+        return;
+      }
+    }
+    const { transferId, kind, id, offset: reqOffset } = msg;
     try {
       const meta = await invoke<{ fileName: string; fileSize: number; sha256: string } | null>(
         "get_file_source_meta",
@@ -866,6 +881,7 @@ export function useMesh({
             syncPeersUI();
           }
         } else if (msg.type === "chat" && msg.message) {
+          if (waitingApprovalRef.current) return;
           const added = await invoke<boolean>("persist_incoming_message", {
             message: msg.message,
           }).catch(() => false);
@@ -900,6 +916,13 @@ export function useMesh({
           }).catch(() => false);
           if (added) callbacksRef.current.onReaction(msg.reaction);
         } else if (msg.type === "sync_req") {
+          // Never send chat history to unapproved peers!
+          if (settingsRef.current.requireApproval) {
+            const trusted = await invoke<boolean>("is_peer_trusted", { peerId: entry.peerId }).catch(
+              () => false
+            );
+            if (!trusted) return;
+          }
           const bundle = await invoke<{ messages: ChatMessage[]; reactions: ReactionInfo[] }>(
             "get_sync_bundle",
             { knownIds: msg.knownIds || [] }
@@ -916,6 +939,7 @@ export function useMesh({
             });
           }
         } else if (msg.type === "sync_res") {
+          if (waitingApprovalRef.current) return;
           for (const m of msg.messages || []) {
             const added = await invoke<boolean>("persist_incoming_message", { message: m }).catch(
               () => false
@@ -1340,8 +1364,9 @@ export function useMesh({
         const color = meta.color || "#5865F2";
 
         const trusted = await invoke<boolean>("is_peer_trusted", { peerId: fromId }).catch(() => false);
-        if (!trusted && settingsRef.current.requireApproval && env.kind === "announce") {
-          netLog(`Запрос на вход от «${name}» — ждём подтверждения`);
+        // SECURITY FIX: check BOTH announce AND announce_ack so unapproved peers cannot bypass approval!
+        if (!trusted && settingsRef.current.requireApproval) {
+          netLog(`Запрос на вход от «${name}» (${env.kind}) — ждём подтверждения`);
           const req: PendingPeerRequest = {
             peerId: fromId,
             name,
@@ -1351,7 +1376,7 @@ export function useMesh({
           pendingRef.current.set(fromId, { req, remoteMeta: meta });
           setPendingRequests(Array.from(pendingRef.current.values()).map((v) => v.req));
           await sendSignalSafe(fromId, "waiting_approval", {
-            name: profileRef.current?.name || "Владелец комнаты",
+            name: profileRef.current?.name || "Участник комнаты",
             color: profileRef.current?.color || "#5865F2",
           });
           return;
@@ -1422,10 +1447,12 @@ export function useMesh({
         });
         syncPeersUI();
       } else if (env.kind === "approval_granted") {
+        // Ignore self-approval attempts from unapproved newcomers
+        if (pendingRef.current.has(fromId)) return;
         if (waitingApprovalRef.current) {
           waitingApprovalRef.current = false;
           setWaitingApproval(false);
-          callbacksRef.current.onToast("Вас одобрили в комнате! Теперь можно зайти в голос", "success");
+          callbacksRef.current.onToast("Вас одобрили в комнате! Теперь можно пользоваться чатом и голосом", "success");
         }
         await invoke("upsert_known_peer", {
           peerId: fromId,
@@ -1521,11 +1548,28 @@ export function useMesh({
           });
         }
       } else if (env.kind === "chat_fallback" && env.payload?.message) {
+        if (waitingApprovalRef.current) return;
+        if (settingsRef.current.requireApproval) {
+          const trusted = await invoke<boolean>("is_peer_trusted", { peerId: fromId }).catch(
+            () => false
+          );
+          if (!trusted) {
+            netLog(`Отклонено fallback-сообщение от неодобренного пира ${fromId.slice(0, 8)}`);
+            return;
+          }
+        }
         const added = await invoke<boolean>("persist_incoming_message", {
           message: env.payload.message,
         }).catch(() => false);
         if (added) callbacksRef.current.onChatMessage(env.payload.message);
       } else if (env.kind === "reaction_fallback" && env.payload?.reaction) {
+        if (waitingApprovalRef.current) return;
+        if (settingsRef.current.requireApproval) {
+          const trusted = await invoke<boolean>("is_peer_trusted", { peerId: fromId }).catch(
+            () => false
+          );
+          if (!trusted) return;
+        }
         const added = await invoke<boolean>("persist_incoming_reaction", {
           reaction: env.payload.reaction,
         }).catch(() => false);
@@ -1872,8 +1916,9 @@ export function useMesh({
           anyDirect = true;
         }
       }
-      // Emergency fallback via E2E encrypted ntfy.sh if no direct DataChannel is open
-      if (!anyDirect) {
+      // SECURITY: Never broadcast message plaintext over ntfy.sh when requireApproval is ON
+      // (a newcomer with the invite code could otherwise eavesdrop before being approved).
+      if (!anyDirect && !settingsRef.current.requireApproval) {
         sendSignalSafe(null, "chat_fallback", { message: wire });
       }
     },
@@ -1921,7 +1966,7 @@ export function useMesh({
           anyDirect = true;
         }
       }
-      if (!anyDirect) {
+      if (!anyDirect && !settingsRef.current.requireApproval) {
         sendSignalSafe(null, "reaction_fallback", { reaction });
       }
     },

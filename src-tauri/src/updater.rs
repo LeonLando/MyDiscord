@@ -106,6 +106,8 @@ pub fn register_local_installer(
     };
     let meta_path = storage.updates_dir.join("local-update.json");
     std::fs::write(meta_path, serde_json::to_string_pretty(&artifact)?)?;
+    // Auto-cleanup older installers so data\updates never bloats on disk
+    storage.cleanup_old_updates(Some(&artifact.file_name));
     Ok(artifact)
 }
 
@@ -132,6 +134,7 @@ pub fn save_downloaded_update_metadata(
     };
     let meta_path = storage.updates_dir.join("local-update.json");
     std::fs::write(meta_path, serde_json::to_string_pretty(&artifact)?)?;
+    storage.cleanup_old_updates(Some(&artifact.file_name));
     Ok(artifact)
 }
 

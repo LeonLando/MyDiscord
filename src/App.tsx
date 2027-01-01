@@ -202,6 +202,10 @@ export default function App() {
       soundEffects: true,
       closeToTray: true,
       showOverlay: false,
+      cacheMaxMb: 1024,
+      cacheMaxDays: 30,
+      autoCompressImages: true,
+      autoDownloadImageMaxMb: 8,
     }),
     []
   );
@@ -628,13 +632,52 @@ export default function App() {
         if (!file) continue;
         const reader = new FileReader();
         reader.onload = async () => {
-          const dataUrl = String(reader.result || "");
-          const base64 = dataUrl.split(",")[1];
+          const rawDataUrl = String(reader.result || "");
+          let finalDataUrl = rawDataUrl;
+          let finalMime = file.type;
+          // Compress pasted screenshots/photos (max 1600px WebP, ~5-10x smaller than raw PNG)
+          if (settingsRef.current?.autoCompressImages !== false) {
+            try {
+              const img = new Image();
+              await new Promise<void>((res, rej) => {
+                img.onload = () => res();
+                img.onerror = () => rej();
+                img.src = rawDataUrl;
+              });
+              const maxDim = 1600;
+              let w = img.naturalWidth || img.width;
+              let h = img.naturalHeight || img.height;
+              if (w > maxDim || h > maxDim) {
+                const scale = maxDim / Math.max(w, h);
+                w = Math.round(w * scale);
+                h = Math.round(h * scale);
+              }
+              const canvas = document.createElement("canvas");
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext("2d");
+              if (ctx) {
+                ctx.drawImage(img, 0, 0, w, h);
+                const webp = canvas.toDataURL("image/webp", 0.84);
+                if (webp.startsWith("data:image/webp") && webp.length < rawDataUrl.length) {
+                  finalDataUrl = webp;
+                  finalMime = "image/webp";
+                } else {
+                  const jpg = canvas.toDataURL("image/jpeg", 0.84);
+                  if (jpg.length < rawDataUrl.length) {
+                    finalDataUrl = jpg;
+                    finalMime = "image/jpeg";
+                  }
+                }
+              }
+            } catch {}
+          }
+          const base64 = finalDataUrl.split(",")[1];
           if (!base64) return;
           try {
             const msg = await invoke<ChatMessage>("send_clipboard_image", {
               base64Data: base64,
-              mimeType: file.type,
+              mimeType: finalMime,
               content: composerText.trim(),
             });
             setMessages((prev) => [...prev, msg]);
@@ -726,24 +769,49 @@ export default function App() {
     [pushToast, rtc.downloadAttachment]
   );
 
-  // Telegram-style auto-download for incoming images (up to 25 MB) as soon as a peer is online
+  const handleToggleKeepForever = useCallback(
+    async (attachmentId: string, keep: boolean) => {
+      try {
+        await invoke("set_attachment_keep_forever", { attachmentId, keepForever: keep });
+        setMessages((prev) =>
+          prev.map((m) => ({
+            ...m,
+            attachments: m.attachments.map((a) =>
+              a.id === attachmentId ? { ...a, keepForever: keep } : a
+            ),
+          }))
+        );
+        pushToast(
+          keep
+            ? "Файл защищён от автоочистки («Хранить всегда»)"
+            : "Защита снята — файл будет участвовать в автоочистке",
+          "success"
+        );
+      } catch (e) {
+        pushToast(String(e), "error");
+      }
+    },
+    [pushToast]
+  );
+
+  // Telegram-style auto-download for incoming images (up to configured limit, default 8 MB)
   const connectedPeerCount = peers.filter((p) => p.connected).length;
   useEffect(() => {
-    if (connectedPeerCount === 0) {
-      // Allow retry once a friend reconnects
+    if (connectedPeerCount === 0 || rtc.waitingApproval) {
       autoImageTriedRef.current.clear();
       return;
     }
+    const maxBytes = (settings?.autoDownloadImageMaxMb ?? 8) * 1024 * 1024;
     for (const m of messages) {
       for (const att of m.attachments) {
         if (!att.isImage || att.localPath) continue;
-        if (att.fileSize > 25 * 1024 * 1024) continue;
+        if (att.fileSize > maxBytes) continue;
         if (autoImageTriedRef.current.has(att.id)) continue;
         autoImageTriedRef.current.add(att.id);
         handleDownloadAttachment(att, true);
       }
     }
-  }, [messages, connectedPeerCount, handleDownloadAttachment]);
+  }, [messages, connectedPeerCount, rtc.waitingApproval, settings?.autoDownloadImageMaxMb, handleDownloadAttachment]);
 
   const handleJumpToMessage = (id: string) => {
     const el = document.getElementById(`msg-${id}`);
@@ -865,6 +933,47 @@ export default function App() {
           onCreate={handleCreateRoom}
           onJoin={handleJoinRoom}
         />
+      )}
+
+      {/* Full lockdown screen for unapproved newcomers — zero chat, voice, peer list, or media visible! */}
+      {rtc.waitingApproval && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            left: 68,
+            zIndex: 850,
+            background: "var(--bg-primary)",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 14,
+            padding: 32,
+            textAlign: "center",
+          }}
+        >
+          <div
+            style={{
+              width: 60,
+              height: 60,
+              borderRadius: "50%",
+              background: "rgba(240, 178, 50, 0.16)",
+              border: "2px solid rgba(240, 178, 50, 0.5)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <ShieldAlert size={28} color="#f0b232" />
+          </div>
+          <h2 style={{ margin: 0, fontSize: 21 }}>Ожидание одобрения</h2>
+          <p style={{ margin: 0, maxWidth: 420, color: "var(--text-subtle)", lineHeight: 1.5 }}>
+            Запрос на вход в комнату <strong>«{room?.roomName || "MyDiscord"}»</strong> отправлен.
+            Пока кто-то из участников комнаты не нажмёт <strong>«Принять»</strong>, чат, голос,
+            список участников и файлы полностью скрыты.
+          </p>
+        </div>
       )}
 
       {/* DISCORD-STYLE ROOM RAIL */}
@@ -1606,6 +1715,7 @@ export default function App() {
                   onEditMessage={handleEditMessage}
                   onDeleteMessage={handleDeleteMessage}
                   onTogglePin={handleTogglePin}
+                  onToggleKeepForever={handleToggleKeepForever}
                 />
               );
             })
@@ -1929,6 +2039,7 @@ export default function App() {
           downloadProgress={fileProgress}
           onDownload={(att) => handleDownloadAttachment(att)}
           onJumpToMessage={handleJumpToMessage}
+          onToggleKeepForever={handleToggleKeepForever}
           onClose={() => setGalleryOpen(false)}
         />
       )}

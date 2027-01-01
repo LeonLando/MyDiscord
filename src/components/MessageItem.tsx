@@ -8,6 +8,7 @@ import {
   ExternalLink,
   File as FileIcon,
   FolderOpen,
+  Lock,
   Pencil,
   Pin,
   SmilePlus,
@@ -37,6 +38,7 @@ interface MessageItemProps {
   onEditMessage?: (messageId: string, content: string) => void;
   onDeleteMessage?: (messageId: string) => void;
   onTogglePin?: (messageId: string, pinned: boolean) => void;
+  onToggleKeepForever?: (attachmentId: string, keep: boolean) => void;
 }
 
 function renderHighlighted(text: string, query?: string) {
@@ -59,15 +61,31 @@ function AttachmentView({
   att,
   progress,
   onDownload,
+  onToggleKeepForever,
 }: {
   att: AttachmentInfo;
   progress?: number;
   onDownload: (att: AttachmentInfo) => void;
+  onToggleKeepForever?: (attachmentId: string, keep: boolean) => void;
 }) {
   const [imgUrl, setImgUrl] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const isVideo = att.mimeType.startsWith("video/") || /\.(mp4|webm|mov)$/i.test(att.fileName);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [ctxMenu]);
+
+  const handleContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({ x: e.clientX, y: e.clientY });
+  };
 
   useEffect(() => {
     if (att.isImage && att.localPath) {
@@ -92,12 +110,86 @@ function AttachmentView({
     }
   };
 
+  const renderCtxMenu = () =>
+    ctxMenu ? (
+      <div
+        className="room-ctx-menu"
+        style={{
+          left: Math.min(window.innerWidth - 224, ctxMenu.x),
+          top: Math.min(window.innerHeight - 130, ctxMenu.y),
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {onToggleKeepForever && (
+          <button
+            className="room-ctx-item"
+            onClick={() => {
+              onToggleKeepForever(att.id, !att.keepForever);
+              setCtxMenu(null);
+            }}
+          >
+            <Lock size={14} color={att.keepForever ? "#f0b232" : undefined} />
+            {att.keepForever ? "Убрать «Хранить всегда»" : "Хранить всегда (не удалять)"}
+          </button>
+        )}
+        {att.localPath && (
+          <>
+            <button
+              className="room-ctx-item"
+              onClick={() => {
+                openFile();
+                setCtxMenu(null);
+              }}
+            >
+              <ExternalLink size={14} /> Открыть
+            </button>
+            <button
+              className="room-ctx-item"
+              onClick={() => {
+                revealFile();
+                setCtxMenu(null);
+              }}
+            >
+              <FolderOpen size={14} /> Показать в папке
+            </button>
+          </>
+        )}
+      </div>
+    ) : null;
+
   if (att.isImage && imgUrl) {
     return (
       <>
-        <div className="image-attachment" onClick={() => setPreviewOpen(true)} title={att.fileName}>
+        <div
+          className="image-attachment"
+          onClick={() => setPreviewOpen(true)}
+          onContextMenu={handleContextMenu}
+          title={`${att.fileName} (ПКМ — меню)`}
+          style={{ position: "relative" }}
+        >
           <img src={imgUrl} alt={att.fileName} />
+          {att.keepForever && (
+            <span
+              title="Хранить всегда (защищено от автоочистки)"
+              style={{
+                position: "absolute",
+                top: 6,
+                right: 6,
+                background: "rgba(0,0,0,0.68)",
+                borderRadius: 99,
+                padding: "3px 6px",
+                display: "flex",
+                alignItems: "center",
+                gap: 3,
+                fontSize: 10.5,
+                color: "#f0b232",
+              }}
+            >
+              <Lock size={11} />
+            </span>
+          )}
         </div>
+        {renderCtxMenu()}
         {previewOpen && (
           <div className="modal-backdrop" onClick={() => setPreviewOpen(false)}>
             <div
@@ -126,7 +218,10 @@ function AttachmentView({
 
   if (isVideo && videoUrl) {
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 4, maxWidth: 420 }}>
+      <div
+        style={{ display: "flex", flexDirection: "column", gap: 4, maxWidth: 420 }}
+        onContextMenu={handleContextMenu}
+      >
         <video
           src={videoUrl}
           controls
@@ -134,12 +229,14 @@ function AttachmentView({
           style={{ width: "100%", maxHeight: 300, borderRadius: 10, background: "#000" }}
         />
         <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "var(--text-muted)" }}>
+          {att.keepForever && <span title="Хранить всегда"><Lock size={11} color="#f0b232" /></span>}
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{att.fileName}</span>
           <span>({formatFileSize(att.fileSize)})</span>
           <button className="icon-btn" style={{ width: 22, height: 22 }} onClick={revealFile} title="В папке">
             <FolderOpen size={12} />
           </button>
         </div>
+        {renderCtxMenu()}
       </div>
     );
   }
@@ -163,16 +260,18 @@ function AttachmentView({
   }
 
   return (
-    <div className="file-card">
+    <div className="file-card" onContextMenu={handleContextMenu} title="ПКМ — меню файла">
       <div className="file-card-icon">
         <FileIcon size={18} />
       </div>
       <div className="file-card-meta">
-        <div className="file-card-name" title={att.fileName}>
-          {att.fileName}
+        <div className="file-card-name" title={att.fileName} style={{ display: "flex", alignItems: "center", gap: 5 }}>
+          {att.keepForever && <span title="Хранить всегда"><Lock size={12} color="#f0b232" /></span>}
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{att.fileName}</span>
         </div>
         <div className="file-card-size">
           {formatFileSize(att.fileSize)}
+          {att.keepForever ? " • навсегда" : ""}
           {progress !== undefined && progress < 100 && ` • ${Math.round(progress)}%`}
         </div>
         {progress !== undefined && progress < 100 && (
@@ -201,6 +300,7 @@ function AttachmentView({
           Скачать
         </button>
       )}
+      {renderCtxMenu()}
     </div>
   );
 }
@@ -221,6 +321,7 @@ export function MessageItem({
   onEditMessage,
   onDeleteMessage,
   onTogglePin,
+  onToggleKeepForever,
 }: MessageItemProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -422,6 +523,7 @@ export function MessageItem({
                 att={att}
                 progress={downloadProgress[att.id]}
                 onDownload={onDownloadAttachment}
+                onToggleKeepForever={onToggleKeepForever}
               />
             ))}
           </div>

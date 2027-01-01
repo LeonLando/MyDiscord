@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Download, ExternalLink, File as FileIcon, Film, FolderOpen, Image as ImageIcon, X } from "lucide-react";
+import { Download, ExternalLink, File as FileIcon, Film, FolderOpen, Image as ImageIcon, Lock, X } from "lucide-react";
 import { formatFileSize, formatTime, type AttachmentInfo, type ChatMessage } from "../types";
 
 interface MediaGalleryModalProps {
@@ -8,6 +8,7 @@ interface MediaGalleryModalProps {
   downloadProgress: Record<string, number>;
   onDownload: (att: AttachmentInfo) => void;
   onJumpToMessage: (messageId: string) => void;
+  onToggleKeepForever?: (attachmentId: string, keep: boolean) => void;
   onClose: () => void;
 }
 
@@ -41,9 +42,11 @@ export function MediaGalleryModal({
   downloadProgress,
   onDownload,
   onJumpToMessage,
+  onToggleKeepForever,
   onClose,
 }: MediaGalleryModalProps) {
   const [tab, setTab] = useState<GalleryTab>("images");
+  const [ctx, setCtx] = useState<{ att: AttachmentInfo; x: number; y: number } | null>(null);
 
   const items: Array<{ att: AttachmentInfo; msg: ChatMessage }> = [];
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -59,8 +62,8 @@ export function MediaGalleryModal({
   const files = items.filter((x) => !x.att.isImage && !isVideoAtt(x.att));
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card wide" style={{ maxWidth: 760 }} onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop" onClick={() => { setCtx(null); onClose(); }}>
+      <div className="modal-card wide" style={{ maxWidth: 760 }} onClick={(e) => { setCtx(null); e.stopPropagation(); }}>
         <div className="modal-header">
           <h2>Медиа и файлы комнаты</h2>
           <button className="icon-btn" onClick={onClose} title="Закрыть">
@@ -92,6 +95,11 @@ export function MediaGalleryModal({
                 {images.map(({ att, msg }) => (
                   <div
                     key={att.id}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setCtx({ att, x: e.clientX, y: e.clientY });
+                    }}
                     onClick={() => {
                       if (att.localPath) {
                         onJumpToMessage(msg.id);
@@ -100,7 +108,7 @@ export function MediaGalleryModal({
                         onDownload(att);
                       }
                     }}
-                    title={`${att.fileName} • ${msg.authorName}`}
+                    title={`${att.fileName} • ${msg.authorName} (ПКМ — меню)`}
                     style={{
                       height: 124,
                       borderRadius: 8,
@@ -112,6 +120,11 @@ export function MediaGalleryModal({
                     }}
                   >
                     <ImageThumb att={att} />
+                    {att.keepForever && (
+                      <div style={{ position: "absolute", top: 4, right: 4, background: "rgba(0,0,0,0.68)", padding: "3px 5px", borderRadius: 99, color: "#f0b232", display: "flex" }}>
+                        <Lock size={11} />
+                      </div>
+                    )}
                     {!att.localPath && (
                       <div style={{ position: "absolute", bottom: 4, right: 4, background: "rgba(0,0,0,0.65)", padding: "2px 6px", borderRadius: 4, fontSize: 10.5 }}>
                         <Download size={11} />
@@ -133,12 +146,24 @@ export function MediaGalleryModal({
                 {(tab === "videos" ? videos : files).map(({ att, msg }) => {
                   const prog = downloadProgress[att.id];
                   return (
-                    <div key={att.id} className="file-card" style={{ maxWidth: "100%" }}>
+                    <div
+                      key={att.id}
+                      className="file-card"
+                      style={{ maxWidth: "100%" }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setCtx({ att, x: e.clientX, y: e.clientY });
+                      }}
+                    >
                       <div className="file-card-icon">
                         {tab === "videos" ? <Film size={18} /> : <FileIcon size={18} />}
                       </div>
                       <div className="file-card-meta">
-                        <div className="file-card-name" title={att.fileName}>{att.fileName}</div>
+                        <div className="file-card-name" title={att.fileName} style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                          {att.keepForever && <Lock size={12} color="#f0b232" />}
+                          <span>{att.fileName}</span>
+                        </div>
                         <div className="file-card-size">
                           {formatFileSize(att.fileSize)} • {msg.authorName} • {formatTime(msg.createdAt)}
                           {prog !== undefined && prog < 100 && ` • ${Math.round(prog)}%`}
@@ -166,6 +191,24 @@ export function MediaGalleryModal({
           )}
         </div>
       </div>
+      {ctx && onToggleKeepForever && (
+        <div
+          className="room-ctx-menu"
+          style={{ left: Math.min(window.innerWidth - 224, ctx.x), top: Math.min(window.innerHeight - 100, ctx.y) }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="room-ctx-item"
+            onClick={() => {
+              onToggleKeepForever(ctx.att.id, !ctx.att.keepForever);
+              setCtx(null);
+            }}
+          >
+            <Lock size={14} color={ctx.att.keepForever ? "#f0b232" : undefined} />
+            {ctx.att.keepForever ? "Убрать «Хранить всегда»" : "Хранить всегда (не удалять)"}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

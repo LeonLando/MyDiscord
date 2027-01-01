@@ -110,9 +110,9 @@ async fn get_bootstrap_state(
 
     let invite_code = room.as_ref().and_then(|r| encode_invite(r).ok());
 
-    let peers: Vec<PeerStatus> = state
-        .storage
-        .list_known_peers()
+    let peers: Vec<PeerStatus> = room
+        .as_ref()
+        .map(|r| state.storage.list_trusted_peers_in_room(&r.room_id).unwrap_or_default())
         .unwrap_or_default()
         .into_iter()
         .filter(|kp| kp.peer_id != state.local_peer_id && !state.storage.is_peer_blocked(&kp.peer_id))
@@ -386,9 +386,9 @@ async fn upsert_known_peer(
         return Ok(());
     }
     let info = PeerEndpointInfo {
-        peer_id,
-        name,
-        color,
+        peer_id: peer_id.clone(),
+        name: name.clone(),
+        color: color.clone(),
         relay_url: None,
         direct_addrs: vec![],
         last_seen_at: chrono::Utc::now().timestamp_millis(),
@@ -396,12 +396,26 @@ async fn upsert_known_peer(
     state
         .storage
         .upsert_known_peer(&info)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // Room-scoped trust: approval in Room A never grants access to Room B
+    if let Ok(Some(room)) = state.storage.get_room() {
+        let _ = state
+            .storage
+            .upsert_trusted_peer_in_room(&room.room_id, &peer_id, &name, &color);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 async fn is_peer_trusted(state: State<'_, Arc<AppState>>, peer_id: String) -> Result<bool, String> {
-    Ok(state.storage.has_known_peer(&peer_id))
+    if state.storage.is_peer_blocked(&peer_id) {
+        return Ok(false);
+    }
+    let room = match state.storage.get_room().map_err(|e| e.to_string())? {
+        Some(r) => r,
+        None => return Ok(false),
+    };
+    Ok(state.storage.is_peer_trusted_in_room(&room.room_id, &peer_id))
 }
 
 #[tauri::command]
@@ -497,6 +511,7 @@ async fn send_message(
             local_path: Some(dest.to_string_lossy().to_string()),
             is_image,
             download_progress: None,
+            keep_forever: false,
         });
     }
 
@@ -537,6 +552,15 @@ async fn persist_incoming_message(
     if message.room_id != room.room_id || state.storage.is_peer_blocked(&message.author_id) {
         return Ok(false);
     }
+    let settings = state.storage.get_settings().unwrap_or_default();
+    if settings.require_approval
+        && message.author_id != state.local_peer_id
+        && !state
+            .storage
+            .is_peer_trusted_in_room(&room.room_id, &message.author_id)
+    {
+        return Ok(false);
+    }
     let mut clean = message;
     for att in &mut clean.attachments {
         att.local_path = None;
@@ -554,6 +578,17 @@ async fn persist_incoming_reaction(
 ) -> Result<bool, String> {
     if state.storage.is_peer_blocked(&reaction.author_id) {
         return Ok(false);
+    }
+    let settings = state.storage.get_settings().unwrap_or_default();
+    if settings.require_approval && reaction.author_id != state.local_peer_id {
+        if let Ok(Some(room)) = state.storage.get_room() {
+            if !state
+                .storage
+                .is_peer_trusted_in_room(&room.room_id, &reaction.author_id)
+            {
+                return Ok(false);
+            }
+        }
     }
     state
         .storage
@@ -599,6 +634,43 @@ async fn pin_message(
         .pin_message(&message_id, pinned)
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+async fn set_attachment_keep_forever(
+    state: State<'_, Arc<AppState>>,
+    attachment_id: String,
+    keep_forever: bool,
+) -> Result<(), String> {
+    state
+        .storage
+        .set_attachment_keep_forever(&attachment_id, keep_forever)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_storage_stats(
+    state: State<'_, Arc<AppState>>,
+) -> Result<models::StorageStats, String> {
+    state.storage.get_storage_stats().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_media_cache(
+    state: State<'_, Arc<AppState>>,
+    force_all: bool,
+) -> Result<u64, String> {
+    let settings = state.storage.get_settings().unwrap_or_default();
+    let max_bytes = settings.cache_max_mb.saturating_mul(1024 * 1024);
+    let freed = state
+        .storage
+        .cleanup_media_cache(max_bytes, settings.cache_max_days, force_all);
+    Ok(freed)
+}
+
+#[tauri::command]
+async fn cleanup_old_updates_cmd(state: State<'_, Arc<AppState>>) -> Result<u64, String> {
+    Ok(state.storage.cleanup_old_updates(None))
 }
 
 #[tauri::command]
@@ -1403,6 +1475,14 @@ pub fn run() {
     let storage = Arc::new(storage::Storage::open().expect("Failed to initialize SQLite storage"));
     let local_peer_id = resolve_local_peer_id(&storage);
     let init_settings = storage.get_settings().unwrap_or_default();
+    // Automatic startup cleanup: keep only latest update installer, remove stale .part files, enforce cache limits
+    let _ = storage.cleanup_old_updates(None);
+    let _ = storage.cleanup_stale_parts();
+    let _ = storage.cleanup_media_cache(
+        init_settings.cache_max_mb.saturating_mul(1024 * 1024),
+        init_settings.cache_max_days,
+        false,
+    );
     let hotkey_config = Arc::new(RwLock::new(HotkeyConfig::from_settings(&init_settings)));
     let app_state = Arc::new(AppState {
         storage,
@@ -1441,6 +1521,10 @@ pub fn run() {
             edit_message,
             delete_message,
             pin_message,
+            set_attachment_keep_forever,
+            get_storage_stats,
+            clear_media_cache,
+            cleanup_old_updates_cmd,
             mark_message_delivered,
             get_sync_manifest,
             get_sync_bundle,

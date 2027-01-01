@@ -74,6 +74,20 @@ export interface AppSettings {
   soundEffects: boolean;
   closeToTray?: boolean;
   showOverlay?: boolean;
+
+  cacheMaxMb?: number;
+  cacheMaxDays?: number;
+  autoCompressImages?: boolean;
+  autoDownloadImageMaxMb?: number;
+}
+
+export interface StorageStats {
+  filesBytes: number;
+  filesCount: number;
+  protectedBytes: number;
+  protectedCount: number;
+  updatesBytes: number;
+  updatesCount: number;
 }
 
 export interface AttachmentInfo {
@@ -87,6 +101,7 @@ export interface AttachmentInfo {
   localPath: string | null;
   isImage: boolean;
   downloadProgress?: number | null;
+  keepForever?: boolean;
 }
 
 export interface ReactionInfo {

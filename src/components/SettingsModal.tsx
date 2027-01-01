@@ -24,6 +24,7 @@ import {
   type NetworkDiagnostics,
   type PeerStatus,
   type PendingPeerRequest,
+  type StorageStats,
   type UpdateCheckResult,
   type UserProfile,
 } from "../types";
@@ -108,6 +109,7 @@ export function SettingsModal({
   const [bindingKey, setBindingKey] = useState<"ptt" | "mute" | "deafen" | null>(null);
   const [diag, setDiag] = useState<NetworkDiagnostics | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
+  const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
   const [seedVersion, setSeedVersion] = useState(appVersion);
   const [seedNotes, setSeedNotes] = useState("");
   const micTestRef = useRef<{
@@ -246,9 +248,17 @@ export function SettingsModal({
     }
   };
 
+  const loadStorageStats = () => {
+    invoke<StorageStats>("get_storage_stats")
+      .then(setStorageStats)
+      .catch(() => {});
+  };
+
   useEffect(() => {
     if (tab === "network") {
       loadDiagnostics();
+    } else if (tab === "ui") {
+      loadStorageStats();
     }
   }, [tab]);
 
@@ -1144,8 +1154,87 @@ export function SettingsModal({
                   checked={draft.compactMode}
                   onChange={(v) => setDraft({ ...draft, compactMode: v })}
                 />
+                <h3 className="settings-section-title" style={{ marginTop: 12 }}>Хранилище и кэш</h3>
+                <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
+                    <span>Медиа и файлы в кэше:</span>
+                    <strong>{storageStats ? `${formatFileSize(storageStats.filesBytes)} (${storageStats.filesCount} шт.)` : "..."}</strong>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
+                    <span>Защищено («Хранить всегда»):</span>
+                    <strong style={{ color: "#f0b232" }}>{storageStats ? `${formatFileSize(storageStats.protectedBytes)} (${storageStats.protectedCount} шт.)` : "..."}</strong>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
+                    <span>Обновления (для P2P-раздачи):</span>
+                    <strong>{storageStats ? `${formatFileSize(storageStats.updatesBytes)} (${storageStats.updatesCount} шт.)` : "..."}</strong>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                    <button
+                      className="btn btn-secondary"
+                      style={{ padding: "5px 10px", fontSize: 12 }}
+                      onClick={async () => {
+                        const freed = await invoke<number>("clear_media_cache", { forceAll: true }).catch(() => 0);
+                        loadStorageStats();
+                        onToast(`Освобождено ${formatFileSize(freed)} (файлы «Хранить всегда» сохранены)`, "success");
+                      }}
+                    >
+                      Очистить кэш
+                    </button>
+                    <button
+                      className="btn btn-secondary"
+                      style={{ padding: "5px 10px", fontSize: 12 }}
+                      onClick={async () => {
+                        const freed = await invoke<number>("cleanup_old_updates_cmd").catch(() => 0);
+                        loadStorageStats();
+                        onToast(`Удалено старых установщиков: ${formatFileSize(freed)}`, "success");
+                      }}
+                    >
+                      Удалить старые обновления
+                    </button>
+                  </div>
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    Нажмите <strong>ПКМ</strong> по любому фото, видео или файлу → <strong>«Хранить всегда»</strong>, чтобы автоочистка никогда его не удаляла.
+                  </span>
+                </div>
+
+                <div className="field">
+                  <label>Максимальный размер кэша</label>
+                  <select
+                    className="select"
+                    value={draft.cacheMaxMb ?? 1024}
+                    onChange={(e) => setDraft({ ...draft, cacheMaxMb: parseInt(e.target.value, 10) })}
+                  >
+                    <option value={512}>512 МБ</option>
+                    <option value={1024}>1 ГБ (рекомендуется)</option>
+                    <option value={2048}>2 ГБ</option>
+                    <option value={5120}>5 ГБ</option>
+                    <option value={0}>Без лимита</option>
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label>Автоматически чистить файлы старше</label>
+                  <select
+                    className="select"
+                    value={draft.cacheMaxDays ?? 30}
+                    onChange={(e) => setDraft({ ...draft, cacheMaxDays: parseInt(e.target.value, 10) })}
+                  >
+                    <option value={7}>7 дней</option>
+                    <option value={30}>30 дней (рекомендуется)</option>
+                    <option value={90}>90 дней</option>
+                    <option value={0}>Не удалять по сроку</option>
+                  </select>
+                </div>
+
+                <Toggle
+                  title="Сжимать фото/скриншоты перед отправкой"
+                  desc="Уменьшает скриншоты в 5–10 раз (WebP/JPEG до 1600px), экономит диск и трафик"
+                  checked={draft.autoCompressImages !== false}
+                  onChange={(v) => setDraft({ ...draft, autoCompressImages: v })}
+                />
+
                 <div className="info-box">
-                  При закрытии окна программа <strong>полностью выключается</strong> и не висит в фоне (если вы были «главным», друзья автоматически переключатся на другого участника).
+                  При включённом сворачивании в трей программа остаётся в фоне, чтобы не выкидывало из голоса. Полный выход — ПКМ по иконке в трее → <strong>«Закрыть полностью»</strong>.
                 </div>
               </>
             )}

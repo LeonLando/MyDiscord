@@ -98,13 +98,39 @@ impl Storage {
                 name TEXT NOT NULL,
                 blocked_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS room_trusted_peers (
+                room_id TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL,
+                approved_at INTEGER NOT NULL,
+                PRIMARY KEY(room_id, peer_id)
+            );
             "#,
         )?;
-        // Idempotent column migrations for edit/delete/pin/delivery tracking
+        // Idempotent column migrations for edit/delete/pin/delivery tracking & keep_forever
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN edited_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE attachments ADD COLUMN keep_forever INTEGER NOT NULL DEFAULT 0", []);
+
+        // One-time migration: copy existing known_peers into active room's trusted list
+        let trusted_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM room_trusted_peers", [], |r| r.get(0))
+            .unwrap_or(0);
+        if trusted_count == 0 {
+            if let Ok(room_json) = conn.query_row("SELECT value FROM kv WHERE key = 'room'", [], |r| r.get::<_, String>(0)) {
+                if let Ok(room) = serde_json::from_str::<RoomConfig>(&room_json) {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO room_trusted_peers(room_id, peer_id, name, color, approved_at) SELECT ?1, peer_id, name, color, ?2 FROM known_peers",
+                        params![room.room_id, now],
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -291,6 +317,57 @@ impl Storage {
         stmt.exists(params![peer_id]).unwrap_or(false)
     }
 
+    pub fn upsert_trusted_peer_in_room(
+        &self,
+        room_id: &str,
+        peer_id: &str,
+        name: &str,
+        color: &str,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO room_trusted_peers(room_id, peer_id, name, color, approved_at)
+            VALUES(?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(room_id, peer_id) DO UPDATE SET
+                name = excluded.name,
+                color = excluded.color
+            "#,
+            params![room_id, peer_id, name, color, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_peer_trusted_in_room(&self, room_id: &str, peer_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT 1 FROM room_trusted_peers WHERE room_id = ?1 AND peer_id = ?2 LIMIT 1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        stmt.exists(params![room_id, peer_id]).unwrap_or(false)
+    }
+
+    pub fn list_trusted_peers_in_room(&self, room_id: &str) -> Result<Vec<PeerEndpointInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT peer_id, name, color, approved_at FROM room_trusted_peers WHERE room_id = ?1 ORDER BY approved_at DESC",
+        )?;
+        let rows = stmt.query_map(params![room_id], |row| {
+            Ok(PeerEndpointInfo {
+                peer_id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+                relay_url: None,
+                direct_addrs: vec![],
+                last_seen_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     // ---- Blocked peers ----
     pub fn block_peer(&self, peer_id: &str, name: &str) -> Result<()> {
         let now = chrono::Utc::now().timestamp_millis();
@@ -304,6 +381,7 @@ impl Storage {
             params![peer_id, name, now],
         )?;
         conn.execute("DELETE FROM known_peers WHERE peer_id = ?1", params![peer_id])?;
+        conn.execute("DELETE FROM room_trusted_peers WHERE peer_id = ?1", params![peer_id])?;
         Ok(())
     }
 
@@ -444,7 +522,7 @@ impl Storage {
     pub fn get_attachment(&self, attachment_id: &str) -> Result<Option<AttachmentInfo>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, message_id, file_name, file_size, mime_type, sha256, source_peer_id, local_path, is_image FROM attachments WHERE id = ?1",
+            "SELECT id, message_id, file_name, file_size, mime_type, sha256, source_peer_id, local_path, is_image, keep_forever FROM attachments WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![attachment_id])?;
         if let Some(row) = rows.next()? {
@@ -459,10 +537,190 @@ impl Storage {
                 local_path: row.get(7)?,
                 is_image: row.get::<_, i64>(8)? != 0,
                 download_progress: None,
+                keep_forever: row.get::<_, i64>(9)? != 0,
             }))
         } else {
             Ok(None)
         }
+    }
+
+    pub fn set_attachment_keep_forever(&self, attachment_id: &str, keep: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE attachments SET keep_forever = ?1 WHERE id = ?2",
+            params![if keep { 1 } else { 0 }, attachment_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_storage_stats(&self) -> Result<crate::models::StorageStats> {
+        let mut files_bytes = 0u64;
+        let mut files_count = 0usize;
+        let mut protected_bytes = 0u64;
+        let mut protected_count = 0usize;
+        {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT local_path, keep_forever FROM attachments WHERE local_path IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })?;
+            for row in rows {
+                if let Ok((p, keep)) = row {
+                    if let Ok(meta) = std::fs::metadata(&p) {
+                        let len = meta.len();
+                        files_bytes += len;
+                        files_count += 1;
+                        if keep {
+                            protected_bytes += len;
+                            protected_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut updates_bytes = 0u64;
+        let mut updates_count = 0usize;
+        if let Ok(rd) = std::fs::read_dir(&self.updates_dir) {
+            for entry in rd.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        updates_bytes += meta.len();
+                        updates_count += 1;
+                    }
+                }
+            }
+        }
+        Ok(crate::models::StorageStats {
+            files_bytes,
+            files_count,
+            protected_bytes,
+            protected_count,
+            updates_bytes,
+            updates_count,
+        })
+    }
+
+    /// Removes old update installers/checksums, keeping only `keep_file_name` (+ local-update.json).
+    pub fn cleanup_old_updates(&self, keep_file_name: Option<&str>) -> u64 {
+        let mut freed = 0u64;
+        let keep_name = keep_file_name.map(|s| s.to_string()).or_else(|| {
+            let meta_path = self.updates_dir.join("local-update.json");
+            let raw = std::fs::read_to_string(meta_path).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            v.get("fileName").and_then(|x| x.as_str()).map(|s| s.to_string())
+        });
+        if let Ok(rd) = std::fs::read_dir(&self.updates_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name == "local-update.json" {
+                    continue;
+                }
+                if let Some(ref k) = keep_name {
+                    if name == k || name == format!("{k}.sha256") {
+                        continue;
+                    }
+                }
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&path).is_ok() {
+                    freed += sz;
+                }
+            }
+        }
+        freed
+    }
+
+    /// Removes abandoned `.part` download files older than 24 hours.
+    pub fn cleanup_stale_parts(&self) -> u64 {
+        let mut freed = 0u64;
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(24 * 3600))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        for dir in [&self.files_dir, &self.updates_dir] {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if !name.ends_with(".part") {
+                        continue;
+                    }
+                    if let Ok(meta) = entry.metadata() {
+                        let old = meta.modified().map(|m| m < cutoff).unwrap_or(false);
+                        if old && std::fs::remove_file(&path).is_ok() {
+                            freed += meta.len();
+                        }
+                    }
+                }
+            }
+        }
+        freed
+    }
+
+    /// Cleans non-protected downloaded media files (never touches `keep_forever = 1`).
+    /// Message history stays intact so cleaned files can be re-downloaded over P2P anytime.
+    pub fn cleanup_media_cache(&self, max_bytes: u64, max_days: u32, force_all: bool) -> u64 {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let cutoff_ms = if max_days > 0 {
+            now_ms - (max_days as i64) * 24 * 3600 * 1000
+        } else {
+            0
+        };
+        let mut candidates: Vec<(String, String, i64, u64)> = Vec::new();
+        let mut total_unprotected = 0u64;
+        {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = match conn.prepare(
+                r#"
+                SELECT a.id, a.local_path, m.created_at
+                FROM attachments a
+                JOIN messages m ON m.id = a.message_id
+                WHERE a.local_path IS NOT NULL AND a.keep_forever = 0
+                ORDER BY m.created_at ASC
+                "#,
+            ) {
+                Ok(s) => s,
+                Err(_) => return 0,
+            };
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            }) {
+                for row in rows.flatten() {
+                    let len = std::fs::metadata(&row.1).map(|m| m.len()).unwrap_or(0);
+                    total_unprotected += len;
+                    candidates.push((row.0, row.1, row.2, len));
+                }
+            };
+        }
+
+        let mut freed = 0u64;
+        let mut to_clear: Vec<String> = Vec::new();
+
+        for (id, path, created_at, len) in candidates {
+            let over_age = cutoff_ms > 0 && created_at < cutoff_ms;
+            let over_size = max_bytes > 0 && (total_unprotected.saturating_sub(freed)) > max_bytes;
+            if force_all || over_age || over_size {
+                if std::fs::remove_file(&path).is_ok() || !Path::new(&path).exists() {
+                    freed += len;
+                    to_clear.push(id);
+                }
+            }
+        }
+
+        if !to_clear.is_empty() {
+            let conn = self.conn.lock().unwrap();
+            for id in to_clear {
+                let _ = conn.execute(
+                    "UPDATE attachments SET local_path = NULL WHERE id = ?1",
+                    params![id],
+                );
+            }
+        }
+        freed
     }
 
     pub fn edit_message(&self, message_id: &str, content: &str, edited_at: i64) -> Result<bool> {
@@ -543,7 +801,7 @@ impl Storage {
         {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT a.id, a.message_id, a.file_name, a.file_size, a.mime_type, a.sha256, a.source_peer_id, a.local_path, a.is_image
+                SELECT a.id, a.message_id, a.file_name, a.file_size, a.mime_type, a.sha256, a.source_peer_id, a.local_path, a.is_image, a.keep_forever
                 FROM attachments a
                 JOIN messages m ON m.id = a.message_id
                 WHERE m.room_id = ?1
@@ -563,6 +821,7 @@ impl Storage {
                     local_path: verified_path,
                     is_image: row.get::<_, i64>(8)? != 0,
                     download_progress: None,
+                    keep_forever: row.get::<_, i64>(9)? != 0,
                 })
             })?;
             for r in rows {
