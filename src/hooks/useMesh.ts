@@ -222,6 +222,7 @@ export function useMesh({
 }: UseMeshOptions) {
   const [peers, setPeers] = useState<PeerStatus[]>(initialPeers);
   const [pendingRequests, setPendingRequests] = useState<PendingPeerRequest[]>([]);
+  const [waitingApproval, setWaitingApproval] = useState(false);
   const [signalingOnline, setSignalingOnline] = useState(false);
 
   const [inVoice, setInVoice] = useState(false);
@@ -261,6 +262,7 @@ export function useMesh({
   const roomIdRef = useRef(roomId);
   const localPeerIdRef = useRef(localPeerId);
   const inVoiceRef = useRef(inVoice);
+  const waitingApprovalRef = useRef(false);
   const mutedRef = useRef(muted);
   const deafenedRef = useRef(deafened);
   const screenSharingRef = useRef(screenSharing);
@@ -714,6 +716,26 @@ export function useMesh({
     [handleFileRequest]
   );
 
+  const clearRemoteScreen = useCallback((peerId: string, entry?: PeerConnEntry) => {
+    if (entry) {
+      for (const t of entry.remoteScreenStream.getTracks()) {
+        entry.remoteScreenStream.removeTrack(t);
+      }
+    }
+    setRemoteScreens((prev) => {
+      if (!(peerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[peerId];
+      return next;
+    });
+    setStreamStats((prev) => {
+      if (!(peerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[peerId];
+      return next;
+    });
+  }, []);
+
   const wireChatDc = useCallback(
     (entry: PeerConnEntry, dc: RTCDataChannel) => {
       entry.chatDc = dc;
@@ -721,6 +743,10 @@ export function useMesh({
         netLog(`P2P канал открыт с ${entry.name}`);
         entry.lastError = null;
         entry.lastSeenAt = Date.now();
+        if (waitingApprovalRef.current) {
+          waitingApprovalRef.current = false;
+          setWaitingApproval(false);
+        }
         if (entry.connectionKind === "reconnecting" || entry.connectionKind === "offline") {
           entry.connectionKind = "direct";
         }
@@ -796,7 +822,12 @@ export function useMesh({
           }
           if (typeof msg.muted === "boolean") entry.muted = msg.muted;
           if (typeof msg.deafened === "boolean") entry.deafened = msg.deafened;
-          if (typeof msg.screenSharing === "boolean") entry.screenSharing = msg.screenSharing;
+          if (typeof msg.screenSharing === "boolean") {
+            entry.screenSharing = msg.screenSharing;
+            if (!msg.screenSharing) {
+              clearRemoteScreen(entry.peerId, entry);
+            }
+          }
           if (msg.updateOffer) {
             entry.updateOffer = msg.updateOffer;
             callbacksRef.current.onPeerUpdateOffer(entry.peerId, entry.name, msg.updateOffer);
@@ -908,6 +939,35 @@ export function useMesh({
           try {
             await entry.pc.addIceCandidate(msg.candidate);
           } catch {}
+        } else if (msg.type === "screen_stop") {
+          entry.screenSharing = false;
+          clearRemoteScreen(entry.peerId, entry);
+          syncPeersUI();
+        } else if (msg.type === "peer_approved" && msg.peerId) {
+          const apId = msg.peerId as string;
+          const apName = (msg.name as string) || "Друг";
+          const apColor = (msg.color as string) || "#5865F2";
+          if (pendingRef.current.has(apId)) {
+            pendingRef.current.delete(apId);
+            setPendingRequests(Array.from(pendingRef.current.values()).map((v) => v.req));
+          }
+          await invoke("upsert_known_peer", { peerId: apId, name: apName, color: apColor }).catch(() => {});
+          if (apId !== localPeerIdRef.current && !isEntryHealthy(entriesRef.current.get(apId))) {
+            netLog(`${entry.name} одобрил «${apName}» — подключаемся`);
+            sendAnnounce(apId, "announce_ack");
+            if (localPeerIdRef.current < apId) {
+              initiateBundledOffer(apId, apName, apColor);
+            }
+          }
+        } else if (msg.type === "peer_rejected" && msg.peerId) {
+          const rjId = msg.peerId as string;
+          if (pendingRef.current.has(rjId)) {
+            pendingRef.current.delete(rjId);
+            setPendingRequests(Array.from(pendingRef.current.values()).map((v) => v.req));
+          }
+          if (msg.action === "block") {
+            destroyPeerEntry(rjId, false);
+          }
         } else if (msg.type === "leave") {
           destroyPeerEntry(entry.peerId, true);
         }
@@ -1106,16 +1166,13 @@ export function useMesh({
             [peerId]: new MediaStream(entry.remoteScreenStream.getTracks()),
           }));
           track.onended = () => {
-            entry.remoteScreenStream.removeTrack(track);
-            setRemoteScreens((prev) => {
-              const next = { ...prev };
-              if (entry.remoteScreenStream.getVideoTracks().length === 0) {
-                delete next[peerId];
-              } else {
-                next[peerId] = new MediaStream(entry.remoteScreenStream.getTracks());
-              }
-              return next;
-            });
+            entry.screenSharing = false;
+            clearRemoteScreen(peerId, entry);
+          };
+          track.onmute = () => {
+            if (!entry.screenSharing || track.readyState === "ended") {
+              clearRemoteScreen(peerId, entry);
+            }
           };
         }
       };
@@ -1333,6 +1390,13 @@ export function useMesh({
           await initiateBundledOffer(fromId, name, color);
         }
       } else if (env.kind === "waiting_approval") {
+        // Block voice/screen immediately until ANY room member approves us
+        waitingApprovalRef.current = true;
+        setWaitingApproval(true);
+        if (inVoiceRef.current) {
+          leaveVoice();
+          callbacksRef.current.onToast("Дождитесь одобрения участников комнаты, чтобы зайти в голос", "warn");
+        }
         const existing = knownPeersRef.current.get(fromId);
         const meta = env.payload || {};
         knownPeersRef.current.set(fromId, {
@@ -1357,8 +1421,23 @@ export function useMesh({
           lastSeenAt: Date.now(),
         });
         syncPeersUI();
+      } else if (env.kind === "approval_granted") {
+        if (waitingApprovalRef.current) {
+          waitingApprovalRef.current = false;
+          setWaitingApproval(false);
+          callbacksRef.current.onToast("Вас одобрили в комнате! Теперь можно зайти в голос", "success");
+        }
+        await invoke("upsert_known_peer", {
+          peerId: fromId,
+          name: env.payload?.name || "Участник",
+          color: env.payload?.color || "#5865F2",
+        }).catch(() => {});
+        sendAnnounce(fromId, "announce_ack");
       } else if (env.kind === "approval_rejected") {
-        callbacksRef.current.onToast("Владелец комнаты отклонил ваш запрос на вход", "warn");
+        waitingApprovalRef.current = true;
+        setWaitingApproval(true);
+        if (inVoiceRef.current) leaveVoice();
+        callbacksRef.current.onToast("Участник комнаты отклонил ваш запрос на вход", "warn");
       } else if (env.kind === "rtc_offer" && env.payload?.description) {
         const meta = env.payload.meta || {};
         const name = meta.name || knownPeersRef.current.get(fromId)?.name || "Друг";
@@ -1901,6 +1980,19 @@ export function useMesh({
           directAddrs: [],
         });
         syncPeersUI();
+        // Notify the approved newcomer AND every other connected member so any member can approve once!
+        await sendSignalSafe(peerId, "approval_granted", {
+          name: profileRef.current?.name || "Участник",
+          color: profileRef.current?.color || "#5865F2",
+        });
+        for (const entry of entriesRef.current.values()) {
+          sendOverChatDc(entry, {
+            type: "peer_approved",
+            peerId,
+            name: item.req.name,
+            color: item.req.color,
+          });
+        }
         await sendAnnounce(peerId, "announce_ack");
         if (localPeerIdRef.current < peerId) {
           // Give friend a moment to process announce_ack and mark us trusted before rtc_offer arrives
@@ -1910,9 +2002,15 @@ export function useMesh({
       } else if (action === "block") {
         await invoke("block_peer", { peerId, name: item.req.name }).catch(() => {});
         await sendSignalSafe(peerId, "approval_rejected", {});
+        for (const entry of entriesRef.current.values()) {
+          sendOverChatDc(entry, { type: "peer_rejected", peerId, action: "block" });
+        }
         destroyPeerEntry(peerId, false);
       } else {
         await sendSignalSafe(peerId, "approval_rejected", {});
+        for (const entry of entriesRef.current.values()) {
+          sendOverChatDc(entry, { type: "peer_rejected", peerId, action: "reject" });
+        }
       }
     },
     [destroyPeerEntry, initiateBundledOffer, sendAnnounce, sendSignalSafe, syncPeersUI]
@@ -2014,6 +2112,10 @@ export function useMesh({
   }, []);
 
   const joinVoice = useCallback(async () => {
+    if (waitingApprovalRef.current) {
+      callbacksRef.current.onToast("Сначала дождитесь одобрения участников комнаты", "warn");
+      return;
+    }
     let rawStream: MediaStream | null = null;
     let pipeline: VoicePipeline | null = null;
     try {
@@ -2153,8 +2255,12 @@ export function useMesh({
     setLocalScreenStream(null);
     setScreenSharing(false);
     screenSharingRef.current = false;
+    // Explicit signal immediately closes black video on every friend's screen
+    for (const entry of entriesRef.current.values()) {
+      sendOverChatDc(entry, { type: "screen_stop" });
+    }
     broadcastVoiceState();
-  }, [broadcastVoiceState]);
+  }, [broadcastVoiceState, sendOverChatDc]);
 
   const leaveVoice = useCallback(() => {
     if (screenSharingRef.current) stopScreenShare();
@@ -2345,6 +2451,8 @@ export function useMesh({
     knownPeersRef.current.clear();
     pendingRef.current.clear();
     setPendingRequests([]);
+    waitingApprovalRef.current = false;
+    setWaitingApproval(false);
     setPeers([]);
     announcedRoomRef.current = null;
   }, [destroyPeerEntry]);
@@ -2514,6 +2622,7 @@ export function useMesh({
   return {
     peers,
     pendingRequests,
+    waitingApproval,
     signalingOnline,
     inVoice,
     muted,

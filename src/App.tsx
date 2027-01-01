@@ -474,14 +474,16 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [searchQuery]);
 
-  // Screen stage sources
+  // Screen stage sources (only show live streams whose owner is actively screenSharing!)
   const streamSources: StreamSourceItem[] = useMemo(() => {
     const list: StreamSourceItem[] = [];
     for (const [peerId, stream] of Object.entries(rtc.remoteScreens)) {
       const p = peers.find((x) => x.peerId === peerId);
+      const hasLiveVideo = stream.getVideoTracks().some((t) => t.readyState === "live");
+      if (!p?.screenSharing || !hasLiveVideo) continue;
       list.push({
         id: peerId,
-        label: `Экран: ${p?.name || "Друг"}`,
+        label: `Экран: ${p.name || "Друг"}`,
         stream,
         isSelf: false,
         stats: rtc.streamStats[peerId],
@@ -966,7 +968,17 @@ export default function App() {
             </div>
 
             <div className="voice-card">
-              {!rtc.inVoice ? (
+              {rtc.waitingApproval ? (
+                <button
+                  className="voice-action-btn"
+                  disabled
+                  style={{ opacity: 0.75, background: "rgba(240, 178, 50, 0.16)", color: "#f9d678" }}
+                  title="Участники комнаты должны одобрить ваш вход"
+                >
+                  <ShieldAlert size={15} />
+                  Ждём одобрения…
+                </button>
+              ) : !rtc.inVoice ? (
                 <button className="voice-action-btn join" onClick={rtc.joinVoice}>
                   <Phone size={15} />
                   Войти в голос
