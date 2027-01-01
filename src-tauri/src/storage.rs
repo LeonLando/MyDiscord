@@ -107,6 +107,12 @@ impl Storage {
                 approved_at INTEGER NOT NULL,
                 PRIMARY KEY(room_id, peer_id)
             );
+
+            CREATE TABLE IF NOT EXISTS peer_pubkeys (
+                peer_id TEXT PRIMARY KEY,
+                pub_key TEXT NOT NULL,
+                first_seen_at INTEGER NOT NULL
+            );
             "#,
         )?;
         // Idempotent column migrations for edit/delete/pin/delivery tracking & keep_forever
@@ -308,13 +314,58 @@ impl Storage {
         Ok(())
     }
 
-    pub fn has_known_peer(&self, peer_id: &str) -> bool {
+    pub fn load_or_create_ed25519_key(&self) -> Result<[u8; 32]> {
+        if let Some(hex_key) = self.get_kv("ed25519_signing_key")? {
+            if let Ok(bytes) = hex::decode(hex_key.trim()) {
+                if bytes.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    return Ok(arr);
+                }
+            }
+        }
+        let mut arr = [0u8; 32];
+        rand::fill(&mut arr);
+        self.set_kv("ed25519_signing_key", &hex::encode(arr))?;
+        Ok(arr)
+    }
+
+    /// Trust-On-First-Use (TOFU) public key pinning.
+    /// Returns true if key matches existing pin or was freshly pinned; false on key mismatch (spoof attempt!).
+    pub fn verify_or_pin_peer_pubkey(&self, peer_id: &str, pub_key_hex: &str) -> bool {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = match conn.prepare("SELECT 1 FROM known_peers WHERE peer_id = ?1 LIMIT 1") {
-            Ok(s) => s,
-            Err(_) => return false,
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT pub_key FROM peer_pubkeys WHERE peer_id = ?1",
+                params![peer_id],
+                |r| r.get(0),
+            )
+            .ok();
+        match existing {
+            Some(pinned) => pinned.eq_ignore_ascii_case(pub_key_hex),
+            None => {
+                let now = chrono::Utc::now().timestamp_millis();
+                conn.execute(
+                    "INSERT OR IGNORE INTO peer_pubkeys(peer_id, pub_key, first_seen_at) VALUES(?1, ?2, ?3)",
+                    params![peer_id, pub_key_hex, now],
+                )
+                .is_ok()
+            }
+        }
+    }
+
+    pub fn is_path_inside_storage(&self, target: &Path) -> bool {
+        let Ok(canon_target) = std::fs::canonicalize(target) else {
+            return false;
         };
-        stmt.exists(params![peer_id]).unwrap_or(false)
+        for base in [&self.files_dir, &self.updates_dir] {
+            if let Ok(canon_base) = std::fs::canonicalize(base) {
+                if canon_target.starts_with(&canon_base) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn upsert_trusted_peer_in_room(
@@ -723,20 +774,26 @@ impl Storage {
         freed
     }
 
-    pub fn edit_message(&self, message_id: &str, content: &str, edited_at: i64) -> Result<bool> {
+    pub fn edit_message(
+        &self,
+        message_id: &str,
+        author_id: &str,
+        content: &str,
+        edited_at: i64,
+    ) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
-            "UPDATE messages SET content = ?1, edited_at = ?2 WHERE id = ?3 AND deleted = 0",
-            params![content, edited_at, message_id],
+            "UPDATE messages SET content = ?1, edited_at = ?2 WHERE id = ?3 AND author_id = ?4 AND deleted = 0",
+            params![content, edited_at, message_id, author_id],
         )?;
         Ok(changed > 0)
     }
 
-    pub fn delete_message(&self, message_id: &str) -> Result<bool> {
+    pub fn delete_message(&self, message_id: &str, author_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
-            "UPDATE messages SET content = '', deleted = 1, pinned = 0 WHERE id = ?1",
-            params![message_id],
+            "UPDATE messages SET content = '', deleted = 1, pinned = 0 WHERE id = ?1 AND author_id = ?2",
+            params![message_id, author_id],
         )?;
         Ok(changed > 0)
     }

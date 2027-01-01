@@ -5,6 +5,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -151,6 +152,38 @@ pub struct SignalingEnvelope {
     pub kind: String,
     pub payload: serde_json::Value,
     pub ts: i64,
+    #[serde(default)]
+    pub pub_key: Option<String>,
+    #[serde(default)]
+    pub sig: Option<String>,
+}
+
+fn envelope_sign_bytes(env: &SignalingEnvelope) -> Vec<u8> {
+    let to = env.to_peer_id.as_deref().unwrap_or("");
+    let payload_str = serde_json::to_string(&env.payload).unwrap_or_default();
+    format!(
+        "mydc-sig-v1|{}|{}|{}|{}|{}|{}|{}",
+        env.id, env.room_id, env.from_peer_id, to, env.kind, env.ts, payload_str
+    )
+    .into_bytes()
+}
+
+fn verify_envelope_signature(env: &SignalingEnvelope) -> Result<bool> {
+    let (Some(pk_hex), Some(sig_hex)) = (&env.pub_key, &env.sig) else {
+        // Legacy pre-0.4.0 unsigned frame
+        return Ok(false);
+    };
+    let pk_bytes = hex::decode(pk_hex)?;
+    let sig_bytes = hex::decode(sig_hex)?;
+    if pk_bytes.len() != 32 || sig_bytes.len() != 64 {
+        return Err(anyhow!("Invalid Ed25519 key/signature length"));
+    }
+    let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| anyhow!("Bad key"))?;
+    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| anyhow!("Bad sig"))?;
+    let vk = VerifyingKey::from_bytes(&pk_arr)?;
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify(&envelope_sign_bytes(env), &sig)?;
+    Ok(true)
 }
 
 pub struct SignalingClient {
@@ -161,6 +194,8 @@ pub struct SignalingClient {
     active_url: Arc<RwLock<String>>,
     pub topic: String,
     key: [u8; 32],
+    signing_key: SigningKey,
+    pub_key_hex: String,
     http: reqwest::Client,
     storage: Arc<Storage>,
     app: AppHandle,
@@ -198,6 +233,9 @@ impl SignalingClient {
         }
         let topic = derive_room_topic(&room);
         let key = derive_room_key(&room);
+        let ed_seed = storage.load_or_create_ed25519_key().unwrap_or([0u8; 32]);
+        let signing_key = SigningKey::from_bytes(&ed_seed);
+        let pub_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
 
         let http = reqwest::Client::builder()
             .user_agent(format!("MyDiscord/{APP_VERSION}"))
@@ -213,6 +251,8 @@ impl SignalingClient {
             active_url: Arc::new(RwLock::new(base_url)),
             topic,
             key,
+            signing_key,
+            pub_key_hex,
             http,
             storage,
             app,
@@ -391,6 +431,36 @@ impl SignalingClient {
             return;
         }
 
+        // Verify Ed25519 signature + TOFU public key pinning to prevent peer_id spoofing!
+        match verify_envelope_signature(&env) {
+            Ok(true) => {
+                if let Some(ref pk_hex) = env.pub_key {
+                    if !self
+                        .storage
+                        .verify_or_pin_peer_pubkey(&env.from_peer_id, pk_hex)
+                    {
+                        self.log_event(format!(
+                            "БЛОК: несовпадение Ed25519 ключа для peer {} (попытка подмены!)",
+                            &env.from_peer_id[..8.min(env.from_peer_id.len())]
+                        ))
+                        .await;
+                        return;
+                    }
+                }
+            }
+            Ok(false) => {
+                // Allow legacy pre-0.4.0 clients temporarily during rollout
+            }
+            Err(_) => {
+                self.log_event(format!(
+                    "БЛОК: недействительная Ed25519 подпись от {}",
+                    &env.from_peer_id[..8.min(env.from_peer_id.len())]
+                ))
+                .await;
+                return;
+            }
+        }
+
         // Deduplicate messages
         let now = chrono::Utc::now().timestamp_millis();
         {
@@ -414,7 +484,7 @@ impl SignalingClient {
         kind: String,
         payload: serde_json::Value,
     ) -> Result<()> {
-        let env = SignalingEnvelope {
+        let mut env = SignalingEnvelope {
             id: uuid::Uuid::new_v4().to_string(),
             room_id: self.room.room_id.clone(),
             from_peer_id: self.local_peer_id.clone(),
@@ -422,7 +492,12 @@ impl SignalingClient {
             kind: kind.clone(),
             payload,
             ts: chrono::Utc::now().timestamp_millis(),
+            pub_key: Some(self.pub_key_hex.clone()),
+            sig: None,
         };
+        let msg_bytes = envelope_sign_bytes(&env);
+        let signature = self.signing_key.sign(&msg_bytes);
+        env.sig = Some(hex::encode(signature.to_bytes()));
         let json = serde_json::to_vec(&env)?;
         let encrypted = encrypt_payload(&self.key, &json)?;
         if encrypted.len() > 4000 {
@@ -533,5 +608,30 @@ mod tests {
         bad.pop();
         bad.push(if enc.ends_with('A') { 'B' } else { 'A' });
         assert!(decrypt_payload(&k1, &bad).is_err());
+    }
+
+    #[test]
+    fn ed25519_sign_verify_and_spoof_rejection() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let mut env = SignalingEnvelope {
+            id: "1".to_string(),
+            room_id: "r1".to_string(),
+            from_peer_id: "p1".to_string(),
+            to_peer_id: None,
+            kind: "announce".to_string(),
+            payload: serde_json::json!({ "name": "Alice" }),
+            ts: 1700000000000,
+            pub_key: Some(pk_hex),
+            sig: None,
+        };
+        let sig = sk.sign(&envelope_sign_bytes(&env));
+        env.sig = Some(hex::encode(sig.to_bytes()));
+        assert_eq!(verify_envelope_signature(&env).unwrap(), true);
+
+        // Tampering with from_peer_id or payload must fail verification!
+        let mut spoofed = env.clone();
+        spoofed.from_peer_id = "victim".to_string();
+        assert!(verify_envelope_signature(&spoofed).is_err());
     }
 }

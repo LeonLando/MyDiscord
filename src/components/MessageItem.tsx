@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
@@ -72,7 +72,30 @@ function AttachmentView({
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const [inView, setInView] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
   const isVideo = att.mimeType.startsWith("video/") || /\.(mp4|webm|mov)$/i.test(att.fileName);
+  const isDangerousFile = /\.(exe|msi|bat|cmd|ps1|vbs|vbe|js|jse|scr|reg|hta|pif|com)$/i.test(
+    att.fileName
+  );
+
+  // Lazy-load media only when near the viewport to keep WebView2 RAM usage low
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || (!att.isImage && !isVideo)) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setInView(true);
+        } else if (isVideo) {
+          setInView(false);
+        }
+      },
+      { rootMargin: "420px" }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [att.isImage, isVideo]);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -88,21 +111,30 @@ function AttachmentView({
   };
 
   useEffect(() => {
-    if (att.isImage && att.localPath) {
+    if (!inView || !att.localPath) {
+      if (isVideo && !inView) setVideoUrl(null);
+      return;
+    }
+    if (att.isImage && !imgUrl) {
       invoke<string | null>("read_image_data_url", { attachmentId: att.id })
         .then((url) => setImgUrl(url))
         .catch(() => {});
-    } else if (isVideo && att.localPath && att.fileSize <= 40 * 1024 * 1024) {
+    } else if (isVideo && !videoUrl && att.fileSize <= 40 * 1024 * 1024) {
       invoke<string | null>("read_video_data_url", { attachmentId: att.id })
         .then((url) => setVideoUrl(url))
         .catch(() => {});
     }
-  }, [att.id, att.isImage, att.localPath, att.fileSize, isVideo]);
+  }, [inView, att.id, att.isImage, att.localPath, att.fileSize, isVideo, imgUrl, videoUrl]);
 
   const openFile = () => {
-    if (att.localPath) {
-      invoke("open_file_default", { path: att.localPath }).catch(() => {});
+    if (!att.localPath) return;
+    if (isDangerousFile) {
+      const ok = window.confirm(
+        `Внимание! «${att.fileName}» — исполняемый файл или скрипт.\nЗапускать его можно только если вы полностью доверяете отправителю.\n\nВсё равно открыть?`
+      );
+      if (!ok) return;
     }
+    invoke("open_file_default", { path: att.localPath }).catch(() => {});
   };
   const revealFile = () => {
     if (att.localPath) {
@@ -157,17 +189,26 @@ function AttachmentView({
       </div>
     ) : null;
 
+  if (att.isImage && att.localPath && !imgUrl) {
+    return (
+      <div ref={wrapRef} className="file-card" style={{ minWidth: 200, color: "var(--text-muted)", fontSize: 12 }}>
+        Загрузка превью {att.fileName}...
+      </div>
+    );
+  }
+
   if (att.isImage && imgUrl) {
     return (
       <>
         <div
+          ref={wrapRef}
           className="image-attachment"
           onClick={() => setPreviewOpen(true)}
           onContextMenu={handleContextMenu}
           title={`${att.fileName} (ПКМ — меню)`}
           style={{ position: "relative" }}
         >
-          <img src={imgUrl} alt={att.fileName} />
+          <img src={imgUrl} alt={att.fileName} loading="lazy" />
           {att.keepForever && (
             <span
               title="Хранить всегда (защищено от автоочистки)"
@@ -216,9 +257,18 @@ function AttachmentView({
     );
   }
 
+  if (isVideo && att.localPath && att.fileSize <= 40 * 1024 * 1024 && !videoUrl) {
+    return (
+      <div ref={wrapRef} className="file-card" style={{ minWidth: 240, color: "var(--text-muted)", fontSize: 12 }}>
+        Подготовка видео {att.fileName}...
+      </div>
+    );
+  }
+
   if (isVideo && videoUrl) {
     return (
       <div
+        ref={wrapRef}
         style={{ display: "flex", flexDirection: "column", gap: 4, maxWidth: 420 }}
         onContextMenu={handleContextMenu}
       >

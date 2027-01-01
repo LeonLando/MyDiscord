@@ -45,6 +45,13 @@ struct AppState {
     quitting: AtomicBool,
 }
 
+fn sanitize_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(96)
+        .collect()
+}
+
 fn resolve_local_peer_id(storage: &storage::Storage) -> String {
     if let Ok(Some(profile)) = storage.get_profile() {
         if !profile.id.is_empty() {
@@ -220,7 +227,6 @@ async fn create_room(
         color: None,
         created_at: chrono::Utc::now().timestamp_millis(),
     };
-    let _ = state.storage.clear_known_peers();
     state.storage.save_room(&room).map_err(|e| e.to_string())?;
     start_or_restart_signaling(&state, &app).await;
     let invite = encode_invite(&room).map_err(|e| e.to_string())?;
@@ -544,6 +550,7 @@ async fn send_message(
 async fn persist_incoming_message(
     state: State<'_, Arc<AppState>>,
     message: ChatMessage,
+    from_sync: Option<bool>,
 ) -> Result<bool, String> {
     let room = match state.storage.get_room().map_err(|e| e.to_string())? {
         Some(r) => r,
@@ -553,7 +560,9 @@ async fn persist_incoming_message(
         return Ok(false);
     }
     let settings = state.storage.get_settings().unwrap_or_default();
-    if settings.require_approval
+    // For live messages enforce author trust; for sync_res from an already-trusted peer allow room history!
+    if !from_sync.unwrap_or(false)
+        && settings.require_approval
         && message.author_id != state.local_peer_id
         && !state
             .storage
@@ -601,26 +610,42 @@ async fn edit_message(
     state: State<'_, Arc<AppState>>,
     message_id: String,
     content: String,
+    author_id: Option<String>,
     edited_at: Option<i64>,
-) -> Result<i64, String> {
+) -> Result<bool, String> {
     let ts = edited_at.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    let author = author_id.unwrap_or_else(|| state.local_peer_id.clone());
     state
         .storage
-        .edit_message(&message_id, content.trim(), ts)
-        .map_err(|e| e.to_string())?;
-    Ok(ts)
+        .edit_message(&message_id, &author, content.trim(), ts)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn delete_message(
     state: State<'_, Arc<AppState>>,
     message_id: String,
-) -> Result<(), String> {
+    author_id: Option<String>,
+) -> Result<bool, String> {
+    let author = author_id.unwrap_or_else(|| state.local_peer_id.clone());
     state
         .storage
-        .delete_message(&message_id)
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        .delete_message(&message_id, &author)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_room_trusted_peers(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<PeerEndpointInfo>, String> {
+    let room = match state.storage.get_room().map_err(|e| e.to_string())? {
+        Some(r) => r,
+        None => return Ok(vec![]),
+    };
+    state
+        .storage
+        .list_trusted_peers_in_room(&room.room_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -964,10 +989,11 @@ async fn get_partial_file_size(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file.bin");
+    let safe_id = sanitize_id(&id);
     let tmp_path = if kind == "update" {
         state.storage.updates_dir.join(format!("{safe_name}.part"))
     } else {
-        state.storage.files_dir.join(format!("att_{id}.part"))
+        state.storage.files_dir.join(format!("att_{safe_id}.part"))
     };
     Ok(std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0))
 }
@@ -989,6 +1015,7 @@ async fn begin_incoming_file(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file.bin");
+    let safe_tid = sanitize_id(&transfer_id);
     let (tmp_path, dest_path) = if is_update {
         (
             state.storage.updates_dir.join(format!("{safe_name}.part")),
@@ -996,16 +1023,16 @@ async fn begin_incoming_file(
         )
     } else {
         let part_name = if let Some(ref aid) = attachment_id {
-            format!("att_{aid}.part")
+            format!("att_{}.part", sanitize_id(aid))
         } else {
-            format!("{transfer_id}.part")
+            format!("{safe_tid}.part")
         };
         (
             state.storage.files_dir.join(part_name),
             state
                 .storage
                 .files_dir
-                .join(format!("{}_{}", &transfer_id[..8.min(transfer_id.len())], safe_name)),
+                .join(format!("{}_{}", &safe_tid[..8.min(safe_tid.len())], safe_name)),
         )
     };
     let req_offset = resume_offset.unwrap_or(0);
@@ -1080,6 +1107,10 @@ async fn finish_incoming_file(
     drop(file);
     let actual_sha = hex::encode(hasher.finalize());
 
+    if tr.is_update && tr.expected_sha256.trim().is_empty() {
+        let _ = std::fs::remove_file(&tr.tmp_path);
+        return Err("Отсутствует контрольная сумма SHA-256 для обновления".to_string());
+    }
     if !tr.expected_sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&tr.expected_sha256) {
         let _ = std::fs::remove_file(&tr.tmp_path);
         return Err("Контрольная сумма файла не совпала".to_string());
@@ -1447,7 +1478,11 @@ async fn rotate_room_secret(
 }
 
 #[tauri::command]
-async fn reveal_in_folder(path: String) -> Result<(), String> {
+async fn reveal_in_folder(state: State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !state.storage.is_path_inside_storage(p) {
+        return Err("Доступ к пути вне хранилища MyDiscord запрещён".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer")
@@ -1459,14 +1494,20 @@ async fn reveal_in_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn open_file_default(path: String) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+async fn open_file_default(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    path: String,
+) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !state.storage.is_path_inside_storage(p) {
+        return Err("Доступ к пути вне хранилища MyDiscord запрещён".to_string());
     }
+    // Safe open via tauri-plugin-opener (no cmd.exe shell interpolation!)
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_path(&path, None::<&str>)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1520,6 +1561,7 @@ pub fn run() {
             persist_incoming_reaction,
             edit_message,
             delete_message,
+            list_room_trusted_peers,
             pin_message,
             set_attachment_keep_forever,
             get_storage_stats,

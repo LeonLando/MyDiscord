@@ -1,6 +1,6 @@
 [package]
 name = "mydiscord"
-version = "0.3.2"
+version = "0.4.0"
 description = "Lightweight P2P voice, screen share, and chat app for friends"
 authors = ["LeonLando"]
 edition = "2021"
@@ -27,6 +27,7 @@ base64 = "0.22"
 sha2 = "0.10"
 hex = "0.4"
 aes-gcm = "0.10"
+ed25519-dalek = "2"
 flate2 = "1"
 semver = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }

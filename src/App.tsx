@@ -123,6 +123,7 @@ export default function App() {
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
   const [addRoomOpen, setAddRoomOpen] = useState(false);
   const [roomCtxMenu, setRoomCtxMenu] = useState<{ room: RoomConfig; x: number; y: number } | null>(null);
+  const [confirmRemoveRoom, setConfirmRemoveRoom] = useState<RoomConfig | null>(null);
   const [unreadByRoom, setUnreadByRoom] = useState<Record<string, number>>({});
   const [typingPeers, setTypingPeers] = useState<Record<string, { name: string; until: number }>>({});
   const lastTypingSentRef = useRef<number>(0);
@@ -570,10 +571,15 @@ export default function App() {
     }
   };
 
-  const handleRemoveRoom = async (target: RoomConfig) => {
+  const handleRemoveRoom = (target: RoomConfig) => {
     setRoomCtxMenu(null);
-    const ok = window.confirm(`Выйти из комнаты «${target.roomName}» и убрать её из списка слева?`);
-    if (!ok) return;
+    setConfirmRemoveRoom(target);
+  };
+
+  const confirmRemoveRoomNow = async () => {
+    const target = confirmRemoveRoom;
+    setConfirmRemoveRoom(null);
+    if (!target) return;
     try {
       if (target.roomId === room?.roomId && rtc.inVoice) rtc.leaveVoice();
       const res = await invoke<{ room: RoomConfig | null; rooms: RoomConfig[]; inviteCode: string | null; messages: ChatMessage[] }>(
@@ -1004,6 +1010,22 @@ export default function App() {
               >
                 {roomInitials(r.roomName)}
               </button>
+              {isActive && pendingRequests.length > 0 && (
+                <span
+                  title={`Запросы на вход: ${pendingRequests.length}`}
+                  style={{
+                    position: "absolute",
+                    right: 8,
+                    top: 0,
+                    width: 12,
+                    height: 12,
+                    borderRadius: "50%",
+                    background: "var(--yellow)",
+                    border: "2px solid var(--bg-tertiary)",
+                    pointerEvents: "none",
+                  }}
+                />
+              )}
               {unread > 0 && (
                 <span
                   style={{
@@ -1353,6 +1375,11 @@ export default function App() {
                   {rtc.voiceQuality.rttMs !== null
                     ? `${rtc.voiceQuality.rttMs} мс${rtc.voiceQuality.lossPct > 0 ? ` · -${rtc.voiceQuality.lossPct}%` : ""}`
                     : "В голосе"}
+                  {rtc.activeNoiseMode === "gtcrn"
+                    ? " · GTCRN"
+                    : rtc.activeNoiseMode === "rnnoise"
+                    ? " · RNNoise"
+                    : ""}
                 </span>
               </span>
               <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
@@ -1501,6 +1528,9 @@ export default function App() {
                 placeholder="Поиск по чату..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setSearchQuery("");
+                }}
               />
               {searchQuery && (
                 <button className="search-clear-btn" onClick={() => setSearchQuery("")}>
@@ -2052,6 +2082,34 @@ export default function App() {
           onCreate={(name) => handleCreateRoom(profile.name, profile.color, name)}
           onClose={() => setAddRoomOpen(false)}
         />
+      )}
+
+      {/* Styled confirm modal for leaving/removing a room */}
+      {confirmRemoveRoom && (
+        <div className="modal-backdrop" onClick={() => setConfirmRemoveRoom(null)}>
+          <div className="modal-card" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>Выйти из комнаты?</h2>
+              <button className="icon-btn" onClick={() => setConfirmRemoveRoom(null)}>
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <p style={{ margin: 0, color: "var(--text-subtle)", lineHeight: 1.5 }}>
+                Вы действительно хотите убрать комнату <strong>«{confirmRemoveRoom.roomName}»</strong> из списка слева?
+                Вернуться можно в любой момент по коду приглашения.
+              </p>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <button className="btn btn-secondary" onClick={() => setConfirmRemoveRoom(null)}>
+                  Отмена
+                </button>
+                <button className="btn btn-danger" onClick={confirmRemoveRoomNow}>
+                  Выйти
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Toasts */}

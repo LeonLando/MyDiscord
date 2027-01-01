@@ -238,6 +238,8 @@ export function useMesh({
   const [iceStates, setIceStates] = useState<Record<string, { state: string; kind: string }>>({});
   const [streamStats, setStreamStats] = useState<Record<string, StreamStats>>({});
   const [voiceQuality, setVoiceQuality] = useState<VoiceQuality>({ rttMs: null, lossPct: 0 });
+  const [activeNoiseMode, setActiveNoiseMode] = useState<string>("rnnoise");
+  const activeMicSigRef = useRef<string>("");
 
   const entriesRef = useRef<Map<string, PeerConnEntry>>(new Map());
   const knownPeersRef = useRef<Map<string, PeerStatus>>(new Map());
@@ -882,8 +884,14 @@ export function useMesh({
           }
         } else if (msg.type === "chat" && msg.message) {
           if (waitingApprovalRef.current) return;
+          // SECURITY: prevent author spoofing — live message authorId MUST match the DataChannel sender!
+          if (msg.message.authorId !== entry.peerId) {
+            netLog(`БЛОК: попытка подмены authorId от ${entry.name}`);
+            return;
+          }
           const added = await invoke<boolean>("persist_incoming_message", {
             message: msg.message,
+            fromSync: false,
           }).catch(() => false);
           if (added) callbacksRef.current.onChatMessage(msg.message);
           // Send delivery confirmation so sender gets double checkmark!
@@ -893,15 +901,21 @@ export function useMesh({
           callbacksRef.current.onMessageDelivered?.(msg.messageId);
         } else if (msg.type === "edit_msg" && msg.messageId && typeof msg.content === "string") {
           const ts = typeof msg.editedAt === "number" ? msg.editedAt : Date.now();
-          await invoke("edit_message", {
+          // SECURITY: only the original author can edit their message!
+          const ok = await invoke<boolean>("edit_message", {
             messageId: msg.messageId,
             content: msg.content,
+            authorId: entry.peerId,
             editedAt: ts,
-          }).catch(() => {});
-          callbacksRef.current.onMessageEdited?.(msg.messageId, msg.content, ts);
+          }).catch(() => false);
+          if (ok) callbacksRef.current.onMessageEdited?.(msg.messageId, msg.content, ts);
         } else if (msg.type === "delete_msg" && msg.messageId) {
-          await invoke("delete_message", { messageId: msg.messageId }).catch(() => {});
-          callbacksRef.current.onMessageDeleted?.(msg.messageId);
+          // SECURITY: only the original author can delete their message!
+          const ok = await invoke<boolean>("delete_message", {
+            messageId: msg.messageId,
+            authorId: entry.peerId,
+          }).catch(() => false);
+          if (ok) callbacksRef.current.onMessageDeleted?.(msg.messageId);
         } else if (msg.type === "pin_msg" && msg.messageId) {
           await invoke("pin_message", {
             messageId: msg.messageId,
@@ -938,12 +952,27 @@ export function useMesh({
               reactions: bundle.reactions.slice(i, i + 40),
             });
           }
+          // Share current room's trusted peer list so newly approved 4th+ members see everyone
+          const trustedList = await invoke<Array<{ peerId: string; name: string; color: string }>>(
+            "list_room_trusted_peers"
+          ).catch(() => []);
+          for (const tp of trustedList) {
+            if (tp.peerId !== entry.peerId && tp.peerId !== localPeerIdRef.current) {
+              sendOverChatDc(entry, {
+                type: "peer_approved",
+                peerId: tp.peerId,
+                name: tp.name,
+                color: tp.color,
+              });
+            }
+          }
         } else if (msg.type === "sync_res") {
           if (waitingApprovalRef.current) return;
           for (const m of msg.messages || []) {
-            const added = await invoke<boolean>("persist_incoming_message", { message: m }).catch(
-              () => false
-            );
+            const added = await invoke<boolean>("persist_incoming_message", {
+              message: m,
+              fromSync: true,
+            }).catch(() => false);
             if (added) callbacksRef.current.onChatMessage(m);
           }
           for (const r of msg.reactions || []) {
@@ -1644,6 +1673,87 @@ export function useMesh({
     applyLocalAudioEnabled();
   }, [muted, deafened, settings.inputMode, applyLocalAudioEnabled]);
 
+  // Hot-swap microphone & noise suppressor (RNNoise <-> GTCRN <-> WebRTC <-> Off) live during call!
+  useEffect(() => {
+    if (!inVoice) return;
+    const requestedMode = resolveNoiseMode(settings.noiseSuppressionMode, settings.noiseSuppression);
+    const sig = `${settings.micDeviceId}|${requestedMode}|${settings.echoCancellation}|${settings.autoGainControl}`;
+    if (!activeMicSigRef.current || sig === activeMicSigRef.current) return;
+    activeMicSigRef.current = sig;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const micRes = await openMicStream(
+          requestedMode,
+          {
+            micDeviceId: settings.micDeviceId,
+            micDeviceLabel: settings.micDeviceLabel,
+            echoCancellation: settings.echoCancellation,
+            autoGainControl: settings.autoGainControl,
+          },
+          netLog
+        );
+        if (cancelled || !inVoiceRef.current) {
+          micRes.stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const pipeline = await createVoicePipeline(micRes.stream, {
+          noiseSuppressionMode: requestedMode,
+          micGain: settings.micGain ?? 1.0,
+          vadThreshold: settings.vadThreshold,
+          gateEnabled: settings.inputMode !== "ptt",
+          onLog: netLog,
+        });
+        const newTrack = pipeline.outputStream.getAudioTracks()[0];
+        const oldTrack = localAudioRef.current?.getAudioTracks()[0];
+        if (newTrack) {
+          for (const entry of entriesRef.current.values()) {
+            const sender = entry.pc
+              .getSenders()
+              .find((s) => s.track === oldTrack || s.track?.kind === "audio");
+            if (sender) {
+              await sender.replaceTrack(newTrack).catch(() => {});
+            }
+          }
+        }
+        voicePipelineRef.current?.destroy();
+        localRawAudioRef.current?.getTracks().forEach((t) => t.stop());
+        voicePipelineRef.current = pipeline;
+        localRawAudioRef.current = micRes.stream;
+        localAudioRef.current = pipeline.outputStream;
+        localMicLabelRef.current = micRes.actualLabel;
+        setActiveNoiseMode(pipeline.activeMode);
+        applyLocalAudioEnabled();
+        // Auto-recover if USB headset is unplugged mid-call
+        const rawT = micRes.stream.getAudioTracks()[0];
+        if (rawT) {
+          rawT.onended = () => {
+            if (inVoiceRef.current) {
+              callbacksRef.current.onToast("Микрофон отключился — пробуем переключиться...", "warn");
+              activeMicSigRef.current = "unplugged";
+            }
+          };
+        }
+        netLog(`Микрофон/шумодав обновлён на лету: ${micRes.actualLabel} (${pipeline.activeMode})`);
+      } catch (e) {
+        netLog(`Ошибка переключения микрофона: ${String(e)}`);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    inVoice,
+    settings.micDeviceId,
+    settings.micDeviceLabel,
+    settings.noiseSuppressionMode,
+    settings.noiseSuppression,
+    settings.echoCancellation,
+    settings.autoGainControl,
+    applyLocalAudioEnabled,
+  ]);
+
   useEffect(() => {
     if (voicePipelineRef.current) {
       voicePipelineRef.current.setMicGain(settings.micGain ?? 1.0);
@@ -2191,6 +2301,20 @@ export function useMesh({
       voicePipelineRef.current?.destroy();
       voicePipelineRef.current = pipeline;
       localRawAudioRef.current = rawStream;
+      setActiveNoiseMode(pipeline.activeMode);
+      activeMicSigRef.current = `${s.micDeviceId}|${requestedMode}|${s.echoCancellation}|${s.autoGainControl}`;
+
+      const rawT = rawStream.getAudioTracks()[0];
+      if (rawT) {
+        rawT.onended = () => {
+          if (inVoiceRef.current) {
+            callbacksRef.current.onToast(
+              "Микрофон отключился — выберите другой в настройках",
+              "warn"
+            );
+          }
+        };
+      }
 
       const stream = pipeline.outputStream;
       localAudioRef.current = stream;
@@ -2682,6 +2806,7 @@ export function useMesh({
     iceStates,
     streamStats,
     voiceQuality,
+    activeNoiseMode,
     joinVoice,
     leaveVoice,
     toggleMute,
