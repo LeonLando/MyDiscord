@@ -1,6 +1,6 @@
 [package]
 name = "mydiscord"
-version = "0.1.7"
+version = "0.2.0"
 description = "Lightweight P2P voice, screen share, and chat app for friends"
 authors = ["LeonLando"]
 edition = "2021"
@@ -20,18 +20,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-iroh = "1.7"
-iroh-mdns-address-lookup = "0.4"
 anyhow = "1"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
 sha2 = "0.10"
 hex = "0.4"
+aes-gcm = "0.10"
+flate2 = "1"
 semver = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 futures-util = "0.3"
-url = "2"
 rand = "0.9"
 mime_guess = "2"
 directories = "6"

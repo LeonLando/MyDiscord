@@ -38,14 +38,13 @@ import {
   type ChatMessage,
   type LocalUpdateArtifact,
   type PeerStatus,
-  type PendingPeerRequest,
   type ReactionInfo,
   type RoomConfig,
   type ToastNotice,
   type UpdateCheckResult,
   type UserProfile,
 } from "./types";
-import { useWebRTC } from "./hooks/useWebRTC";
+import { useMesh } from "./hooks/useMesh";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { ScreenStage, type StreamSourceItem } from "./components/ScreenStage";
@@ -78,7 +77,6 @@ export default function App() {
   const [peers, setPeers] = useState<PeerStatus[]>([]);
   const [coordinatorPeerId, setCoordinatorPeerId] = useState<string | null>(null);
   const [localUpdate, setLocalUpdate] = useState<LocalUpdateArtifact | null>(null);
-  const [pendingRequests, setPendingRequests] = useState<PendingPeerRequest[]>([]);
   const [blockedPeers, setBlockedPeers] = useState<BlockedPeer[]>([]);
 
   const [composerText, setComposerText] = useState("");
@@ -146,6 +144,7 @@ export default function App() {
         "stun:stun.l.google.com:19302",
         "stun:stun1.l.google.com:19302",
         "stun:stun.cloudflare.com:3478",
+        "stun:stun.sipnet.ru:3478",
       ],
       turnServer: null,
       autoReconnect: true,
@@ -162,18 +161,79 @@ export default function App() {
     []
   );
 
-  const rtc = useWebRTC({
+  const [initialPeers, setInitialPeers] = useState<PeerStatus[]>([]);
+  const handleCheckUpdatesRef = useRef<(silent?: boolean) => Promise<void>>(async () => {});
+
+  const handleIncomingChat = useCallback(
+    (msg: ChatMessage) => {
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === msg.id)) return prev;
+        return [...prev, msg].sort((a, b) => a.createdAt - b.createdAt);
+      });
+      if (document.hidden && settingsRef.current?.notifyMessages) {
+        pushToast(`${msg.authorName}: ${msg.content || "Файл"}`, "info");
+      }
+      if (settingsRef.current?.soundEffects) playBeep(460, 0.06);
+    },
+    [pushToast]
+  );
+
+  const handleIncomingReaction = useCallback((r: ReactionInfo) => {
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== r.messageId) return m;
+        const filtered = m.reactions.filter(
+          (old) => !(old.emoji === r.emoji && old.authorId === r.authorId)
+        );
+        return { ...m, reactions: [...filtered, r] };
+      })
+    );
+  }, []);
+
+  const handleFileProgress = useCallback((id: string, percent: number) => {
+    setFileProgress((prev) => ({ ...prev, [id]: percent }));
+  }, []);
+
+  const handleUpdateProgress = useCallback((percent: number) => {
+    setUpdateProgress(percent);
+  }, []);
+
+  const handlePeerUpdateOffer = useCallback(() => {
+    if (settingsRef.current?.autoCheckUpdates) {
+      handleCheckUpdatesRef.current(true);
+    }
+  }, []);
+
+  const rtc = useMesh({
     localPeerId,
-    peers,
+    appVersion,
+    profile,
+    roomId: room?.roomId || null,
     settings: settings || defaultSettings,
+    initialPeers,
+    onChatMessage: handleIncomingChat,
+    onReaction: handleIncomingReaction,
+    onFileProgress: handleFileProgress,
+    onUpdateProgress: handleUpdateProgress,
+    onPeerUpdateOffer: handlePeerUpdateOffer,
     onToast: pushToast,
   });
+
+  const pendingRequests = rtc.pendingRequests;
+
+  useEffect(() => {
+    setPeers(rtc.peers);
+    const coord = rtc.peers.find((p) => p.isCoordinator);
+    setCoordinatorPeerId(coord ? coord.peerId : localPeerId || null);
+  }, [rtc.peers, localPeerId]);
 
   const handleCheckUpdates = useCallback(
     async (silent = false) => {
       setCheckingUpdate(true);
       try {
-        const res = await invoke<UpdateCheckResult>("check_for_updates");
+        const res = await invoke<UpdateCheckResult>("check_for_updates", {
+          peerOffers: rtc.getPeerUpdateOffers(),
+        });
         setUpdateCheck(res);
         if (res.updateAvailable) {
           setUpdateBannerDismissed(false);
@@ -192,8 +252,10 @@ export default function App() {
         setCheckingUpdate(false);
       }
     },
-    [pushToast]
+    [pushToast, rtc.getPeerUpdateOffers]
   );
+
+  handleCheckUpdatesRef.current = handleCheckUpdates;
 
   // Bootstrap app state on launch
   useEffect(() => {
@@ -207,9 +269,9 @@ export default function App() {
         setSettings(st.settings);
         setLocalUpdate(st.localUpdateArtifact);
         setMessages(st.messages);
+        setInitialPeers(st.peers);
         setPeers(st.peers);
         setCoordinatorPeerId(st.coordinatorPeerId);
-        setPendingRequests(st.pendingRequests || []);
         setBlockedPeers(st.blockedPeers || []);
         setLoading(false);
 
@@ -225,99 +287,13 @@ export default function App() {
       });
   }, [handleCheckUpdates, pushToast]);
 
-  // Subscribe to backend events
+  // Subscribe to backend events (peer/chat events are handled directly inside useMesh)
   useEffect(() => {
     const unlisteners: Promise<() => void>[] = [];
 
     unlisteners.push(
-      listen<{
-        peers: PeerStatus[];
-        coordinatorPeerId: string | null;
-        pendingRequests?: PendingPeerRequest[];
-      }>("peers-updated", (ev) => {
-        setPeers(ev.payload.peers);
-        setCoordinatorPeerId(ev.payload.coordinatorPeerId);
-        if (ev.payload.pendingRequests) {
-          setPendingRequests(ev.payload.pendingRequests);
-        }
-      })
-    );
-
-    unlisteners.push(
-      listen<{ peerId: string; error: string }>("connection-error", (ev) => {
-        pushToast(`Ошибка входящего подключения: ${ev.payload.error}`, "warn");
-      })
-    );
-
-    unlisteners.push(
-      listen<{ peerId: string; name: string }>("peer-connected", (ev) => {
-        if (settingsRef.current?.notifyPeerJoin) {
-          pushToast(`${ev.payload.name} подключился`, "success");
-        }
-        if (settingsRef.current?.soundEffects) playBeep(620, 0.08);
-      })
-    );
-
-    unlisteners.push(
-      listen<{ peerId: string; name: string }>("peer-disconnected", (ev) => {
-        if (settingsRef.current?.notifyPeerJoin) {
-          pushToast(`${ev.payload.name} вышел`, "info");
-        }
-      })
-    );
-
-    unlisteners.push(
-      listen<ChatMessage>("chat-message", (ev) => {
-        const msg = ev.payload;
-        setMessages((prev) => {
-          if (prev.some((m) => m.id === msg.id)) return prev;
-          return [...prev, msg].sort((a, b) => a.createdAt - b.createdAt);
-        });
-        if (document.hidden && settingsRef.current?.notifyMessages) {
-          pushToast(`${msg.authorName}: ${msg.content || "Файл"}`, "info");
-        }
-        if (settingsRef.current?.soundEffects) playBeep(460, 0.06);
-      })
-    );
-
-    unlisteners.push(
-      listen<ReactionInfo>("chat-reaction", (ev) => {
-        const r = ev.payload;
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.id !== r.messageId) return m;
-            const filtered = m.reactions.filter(
-              (old) => !(old.emoji === r.emoji && old.authorId === r.authorId)
-            );
-            return { ...m, reactions: [...filtered, r] };
-          })
-        );
-      })
-    );
-
-    unlisteners.push(
-      listen<{ id: string; percent: number }>("file-download-progress", (ev) => {
-        setFileProgress((prev) => ({ ...prev, [ev.payload.id]: ev.payload.percent }));
-      })
-    );
-
-    unlisteners.push(
       listen<{ percent: number }>("update-download-progress", (ev) => {
         setUpdateProgress(ev.payload.percent);
-      })
-    );
-
-    unlisteners.push(
-      listen<{ reason: string }>("update-fallback", () => {
-        pushToast("P2P-передача прервалась — переключаемся на GitHub...", "warn");
-      })
-    );
-
-    unlisteners.push(
-      listen<{ version: string }>("peer-update-available", () => {
-        if (settingsRef.current?.autoCheckUpdates) {
-          handleCheckUpdates(true);
-        }
       })
     );
 
@@ -328,26 +304,8 @@ export default function App() {
     );
 
     unlisteners.push(
-      listen<PendingPeerRequest[]>("pending-requests-updated", (ev) => {
-        setPendingRequests(ev.payload);
-        if (ev.payload.length > 0 && settingsRef.current?.soundEffects) {
-          playBeep(740, 0.12);
-        }
-      })
-    );
-
-    unlisteners.push(
       listen<BlockedPeer[]>("blocked-peers-updated", (ev) => {
         setBlockedPeers(ev.payload);
-      })
-    );
-
-    unlisteners.push(
-      listen<{ peerId: string }>("alpn-mismatch", () => {
-        pushToast(
-          "Кто-то пытался подключиться со старой версией или другим кодом комнаты — проверьте, что у обоих свежая версия и новый код!",
-          "warn"
-        );
       })
     );
 
@@ -434,6 +392,7 @@ export default function App() {
     const p = await invoke<UserProfile>("save_profile", { name, color });
     setProfile(p);
     const res = await invoke<{ room: RoomConfig; inviteCode: string }>("create_room", { roomName });
+    rtc.resetForRoom();
     setRoom(res.room);
     setInviteCode(res.inviteCode);
     setMessages([]);
@@ -448,6 +407,7 @@ export default function App() {
       "join_room_by_invite",
       { inviteCode: code }
     );
+    rtc.resetForRoom();
     setRoom(res.room);
     setInviteCode(res.inviteCode);
     setMessages(res.messages);
@@ -464,6 +424,7 @@ export default function App() {
         filePaths: pendingFiles,
       });
       setMessages((prev) => [...prev, msg]);
+      rtc.broadcastChatMessage(msg);
       setComposerText("");
       setPendingFiles([]);
       setReplyTo(null);
@@ -502,6 +463,7 @@ export default function App() {
               content: composerText.trim(),
             });
             setMessages((prev) => [...prev, msg]);
+            rtc.broadcastChatMessage(msg);
             setComposerText("");
             pushToast("Скриншот отправлен", "success");
           } catch (err) {
@@ -526,6 +488,7 @@ export default function App() {
           return { ...m, reactions: [...filtered, r] };
         })
       );
+      rtc.broadcastReaction(r);
     } catch (e) {
       pushToast(`Ошибка реакции: ${String(e)}`, "error");
     }
@@ -534,7 +497,7 @@ export default function App() {
   const handleDownloadAttachment = async (att: AttachmentInfo) => {
     setFileProgress((prev) => ({ ...prev, [att.id]: 1 }));
     try {
-      const path = await invoke<string>("download_attachment", { attachmentId: att.id });
+      const path = await rtc.downloadAttachment(att);
       setFileProgress((prev) => ({ ...prev, [att.id]: 100 }));
       setMessages((prev) =>
         prev.map((m) => ({
@@ -596,7 +559,27 @@ export default function App() {
       "info"
     );
     try {
-      await invoke("download_and_install_update", { info });
+      if (info.source === "p2p" && info.sourcePeerId && info.latestVersion && info.fileName) {
+        try {
+          await rtc.downloadViaP2P(
+            info.sourcePeerId,
+            "update",
+            info.latestVersion,
+            info.fileName,
+            info.fileSize || 0,
+            info.sha256 || "",
+            info.latestVersion,
+            info.releaseNotes || ""
+          );
+          return;
+        } catch (p2pErr) {
+          if (settings?.updatePriority === "p2p_only") {
+            throw p2pErr;
+          }
+          pushToast("P2P-передача прервалась — переключаемся на GitHub...", "warn");
+        }
+      }
+      await invoke("download_and_install_github_update", { info });
     } catch (e) {
       setUpdateProgress(null);
       pushToast(`Ошибка обновления: ${String(e)}`, "error");
@@ -802,7 +785,7 @@ export default function App() {
                 className="icon-btn"
                 style={{ width: 20, height: 20 }}
                 title="Переподключить друзей"
-                onClick={() => invoke("reconnect_all_peers").then(() => pushToast("Пробуем переподключиться к друзьям...", "info"))}
+                onClick={() => rtc.reconnectAll().then(() => pushToast("Пробуем переподключиться к друзьям...", "info"))}
               >
                 <RefreshCw size={12} />
               </button>
@@ -939,8 +922,14 @@ export default function App() {
             </div>
             <div className="user-panel-text">
               <div className="user-panel-name">{profile?.name || "Гость"}</div>
-              <div className="user-panel-sub">
-                {rtc.muted ? "Микрофон выкл." : rtc.deafened ? "Звук выкл." : "В сети"}
+              <div className="user-panel-sub" title={rtc.signalingOnline ? "Канал связи активен (E2E)" : "Подключение к каналу связи..."}>
+                {rtc.muted
+                  ? "Микрофон выкл."
+                  : rtc.deafened
+                  ? "Звук выкл."
+                  : rtc.signalingOnline
+                  ? "В сети"
+                  : "Поиск сети..."}
               </div>
             </div>
           </div>
@@ -1013,7 +1002,7 @@ export default function App() {
                 className="btn btn-success"
                 style={{ padding: "4px 10px", fontSize: 12 }}
                 onClick={async () => {
-                  await invoke("resolve_pending_peer", { peerId: req.peerId, action: "approve" });
+                  await rtc.resolvePending(req.peerId, "approve");
                   pushToast(`${req.name} принят в комнату`, "success");
                 }}
               >
@@ -1023,7 +1012,7 @@ export default function App() {
                 className="btn btn-secondary"
                 style={{ padding: "4px 10px", fontSize: 12 }}
                 onClick={async () => {
-                  await invoke("resolve_pending_peer", { peerId: req.peerId, action: "reject" });
+                  await rtc.resolvePending(req.peerId, "reject");
                   pushToast(`Запрос от ${req.name} отклонён`, "info");
                 }}
               >
@@ -1033,7 +1022,7 @@ export default function App() {
                 className="btn btn-danger"
                 style={{ padding: "4px 10px", fontSize: 12 }}
                 onClick={async () => {
-                  await invoke("resolve_pending_peer", { peerId: req.peerId, action: "block" });
+                  await rtc.resolvePending(req.peerId, "block");
                   pushToast(`${req.name} заблокирован`, "warn");
                 }}
               >
@@ -1281,6 +1270,7 @@ export default function App() {
                 peerId: target.peerId,
                 name: target.name,
               });
+              rtc.disconnectPeer(target.peerId);
               setBlockedPeers(list);
               pushToast(`${target.name} заблокирован и отключён`, "warn");
             }}
@@ -1313,7 +1303,7 @@ export default function App() {
                 <label>Или войти в другую комнату по коду</label>
                 <textarea
                   className="textarea"
-                  placeholder="MYDC1:..."
+                  placeholder="MYDC2:..."
                   value={joinOtherCode}
                   onChange={(e) => setJoinOtherCode(e.target.value)}
                 />
@@ -1356,11 +1346,11 @@ export default function App() {
           onInstallUpdate={handleInstallUpdate}
           onLocalUpdateChanged={setLocalUpdate}
           onReconnectAll={async () => {
-            await invoke("reconnect_all_peers");
+            await rtc.reconnectAll();
             pushToast("Запущено переподключение ко всем друзьям", "info");
           }}
           onResolvePending={async (peerId, action) => {
-            await invoke("resolve_pending_peer", { peerId, action });
+            await rtc.resolvePending(peerId, action);
             if (action === "approve") pushToast("Друг принят в комнату", "success");
             else if (action === "block") pushToast("Пользователь заблокирован", "warn");
             else pushToast("Запрос отклонён", "info");
@@ -1372,11 +1362,13 @@ export default function App() {
           }}
           onRotateRoomSecret={async () => {
             const res = await invoke<{ room: RoomConfig; inviteCode: string }>("rotate_room_secret");
+            rtc.resetForRoom();
             setRoom(res.room);
             setInviteCode(res.inviteCode);
             await navigator.clipboard.writeText(res.inviteCode).catch(() => {});
             pushToast("Новый код комнаты создан и скопирован! Старые коды больше не работают.", "success");
           }}
+          peers={peers}
           onToast={pushToast}
           onClose={() => setSettingsOpen(false)}
         />

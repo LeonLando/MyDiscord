@@ -65,7 +65,7 @@ pub struct AppSettings {
     // Network & Reliability
     pub network_mode: String, // "auto" | "lan_only" | "relay_preferred"
     pub enable_lan_discovery: bool,
-    pub custom_relay_url: String,
+    pub custom_relay_url: String, // optional custom ntfy signaling server URL (empty = https://ntfy.sh)
     pub stun_servers: Vec<String>,
     pub turn_server: Option<IceServerSetting>,
     pub auto_reconnect: bool,
@@ -111,7 +111,7 @@ impl Default for AppSettings {
                 "stun:stun.l.google.com:19302".to_string(),
                 "stun:stun1.l.google.com:19302".to_string(),
                 "stun:stun.cloudflare.com:3478".to_string(),
-                "stun:stun.nextcloud.com:443".to_string(),
+                "stun:stun.sipnet.ru:3478".to_string(),
             ],
             turn_server: None,
             auto_reconnect: true,

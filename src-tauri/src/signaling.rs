@@ -1,0 +1,425 @@
+use crate::models::{PeerEndpointInfo, RoomConfig, APP_VERSION};
+use crate::storage::Storage;
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use anyhow::{anyhow, Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::RwLock;
+
+pub const DEFAULT_SIGNALING_URL: &str = "https://ntfy.sh";
+const INVITE_PREFIX_V2: &str = "MYDC2:";
+const INVITE_PREFIX_V1: &str = "MYDC1:";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InvitePayloadV2 {
+    room_id: String,
+    room_name: String,
+    secret: String,
+    #[serde(default)]
+    custom_relay_url: Option<String>,
+    #[serde(default)]
+    peers: Vec<PeerEndpointInfo>,
+}
+
+pub fn encode_invite(room: &RoomConfig) -> Result<String> {
+    let payload = InvitePayloadV2 {
+        room_id: room.room_id.clone(),
+        room_name: room.room_name.clone(),
+        secret: room.secret.clone(),
+        custom_relay_url: room.custom_relay_url.clone(),
+        peers: vec![],
+    };
+    let json = serde_json::to_vec(&payload)?;
+    Ok(format!("{INVITE_PREFIX_V2}{}", URL_SAFE_NO_PAD.encode(json)))
+}
+
+pub fn decode_invite(code: &str) -> Result<RoomConfig> {
+    let trimmed = code.trim();
+    let b64 = trimmed
+        .strip_prefix(INVITE_PREFIX_V2)
+        .or_else(|| trimmed.strip_prefix(INVITE_PREFIX_V1))
+        .ok_or_else(|| anyhow!("Неверный формат кода приглашения (ожидается MYDC2:... или MYDC1:...)"))?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(b64)
+        .context("Не удалось расшифровать код приглашения")?;
+    let payload: InvitePayloadV2 =
+        serde_json::from_slice(&bytes).context("Код приглашения повреждён")?;
+    if payload.room_id.is_empty() || payload.secret.is_empty() {
+        return Err(anyhow!("В коде приглашения отсутствуют данные комнаты"));
+    }
+    Ok(RoomConfig {
+        room_id: payload.room_id,
+        room_name: payload.room_name,
+        secret: payload.secret,
+        bootstrap_peers: payload.peers,
+        custom_relay_url: payload.custom_relay_url,
+        created_at: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
+pub fn derive_room_topic(room: &RoomConfig) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"mydiscord-topic-v2:");
+    hasher.update(room.room_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(room.secret.as_bytes());
+    let hex_hash = hex::encode(hasher.finalize());
+    format!("mydc_{}", &hex_hash[..28])
+}
+
+fn derive_room_key(room: &RoomConfig) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"mydiscord-e2e-v2:");
+    hasher.update(room.room_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(room.secret.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn encrypt_payload(key: &[u8; 32], plaintext: &[u8]) -> Result<String> {
+    // Gzip compress first so full SDP+ICE bundles fit easily inside ntfy's 4KB inline limit
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    gz.write_all(plaintext)?;
+    let compressed = gz.finish()?;
+
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| anyhow!("Cipher init failed: {e}"))?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::fill(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, compressed.as_ref())
+        .map_err(|e| anyhow!("Encrypt failed: {e}"))?;
+
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(format!("E2:{}", URL_SAFE_NO_PAD.encode(out)))
+}
+
+fn decrypt_payload(key: &[u8; 32], encoded: &str) -> Result<Vec<u8>> {
+    let b64 = encoded
+        .trim()
+        .strip_prefix("E2:")
+        .ok_or_else(|| anyhow!("Not an E2E signaling frame"))?;
+    let raw = URL_SAFE_NO_PAD.decode(b64)?;
+    if raw.len() <= 12 {
+        return Err(anyhow!("Frame too short"));
+    }
+    let (nonce_bytes, ct) = raw.split_at(12);
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| anyhow!("Cipher init failed: {e}"))?;
+    let compressed = cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        .map_err(|_| anyhow!("Wrong room key or corrupted frame"))?;
+
+    let mut dec = GzDecoder::new(&compressed[..]);
+    let mut plaintext = Vec::new();
+    dec.read_to_end(&mut plaintext)?;
+    Ok(plaintext)
+}
+
+#[derive(Debug, Deserialize)]
+struct NtfyEvent {
+    event: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignalingEnvelope {
+    pub id: String,
+    pub room_id: String,
+    pub from_peer_id: String,
+    pub to_peer_id: Option<String>, // None = broadcast to room
+    pub kind: String,
+    pub payload: serde_json::Value,
+    pub ts: i64,
+}
+
+pub struct SignalingClient {
+    pub local_peer_id: String,
+    pub room: RoomConfig,
+    pub base_url: String,
+    pub topic: String,
+    key: [u8; 32],
+    http: reqwest::Client,
+    storage: Arc<Storage>,
+    app: AppHandle,
+    connected: AtomicBool,
+    shutdown: AtomicBool,
+    pub recent_logs: Arc<RwLock<Vec<String>>>,
+    seen_ids: Arc<RwLock<HashMap<String, i64>>>,
+    last_error: Arc<RwLock<Option<String>>>,
+}
+
+impl SignalingClient {
+    pub fn start(
+        local_peer_id: String,
+        room: RoomConfig,
+        custom_url: &str,
+        storage: Arc<Storage>,
+        app: AppHandle,
+        recent_logs: Arc<RwLock<Vec<String>>>,
+    ) -> Arc<Self> {
+        let base_url = {
+            let trimmed = custom_url.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                DEFAULT_SIGNALING_URL.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let topic = derive_room_topic(&room);
+        let key = derive_room_key(&room);
+
+        let http = reqwest::Client::builder()
+            .user_agent(format!("MyDiscord/{APP_VERSION}"))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let client = Arc::new(Self {
+            local_peer_id,
+            room,
+            base_url,
+            topic,
+            key,
+            http,
+            storage,
+            app,
+            connected: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            recent_logs,
+            seen_ids: Arc::new(RwLock::new(HashMap::new())),
+            last_error: Arc::new(RwLock::new(None)),
+        });
+
+        let c = client.clone();
+        tokio::spawn(async move {
+            c.listen_loop().await;
+        });
+
+        client
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub async fn get_last_error(&self) -> Option<String> {
+        self.last_error.read().await.clone()
+    }
+
+    pub async fn log_event(&self, msg: impl Into<String>) {
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        let line = format!("[{ts}] {}", msg.into());
+        {
+            let mut logs = self.recent_logs.write().await;
+            if logs.len() >= 80 {
+                logs.remove(0);
+            }
+            logs.push(line.clone());
+        }
+        if let Some(parent) = self.storage.files_dir.parent() {
+            let log_path = parent.join("network.log");
+            let too_big = std::fs::metadata(&log_path)
+                .map(|m| m.len() > 120_000)
+                .unwrap_or(false);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(!too_big)
+                .truncate(too_big)
+                .open(&log_path)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    async fn listen_loop(self: Arc<Self>) {
+        let url = format!("{}/{}/json", self.base_url, self.topic);
+        self.log_event(format!(
+            "Сигналинг v{APP_VERSION}: подключение к {} (канал {})",
+            self.base_url,
+            &self.topic[..12]
+        ))
+        .await;
+
+        let mut backoff_secs = 2u64;
+        while !self.shutdown.load(Ordering::Relaxed) {
+            let req = self.http.get(&url).send().await;
+
+            match req {
+                Ok(resp) if resp.status().is_success() => {
+                    backoff_secs = 2;
+                    self.connected.store(true, Ordering::Relaxed);
+                    *self.last_error.write().await = None;
+                    let _ = self.app.emit(
+                        "signaling-status",
+                        serde_json::json!({ "connected": true, "url": self.base_url }),
+                    );
+                    self.log_event("Сигналинг подключён (E2E AES-256-GCM)").await;
+
+                    let mut stream = resp.bytes_stream();
+                    let mut buf = String::new();
+                    while !self.shutdown.load(Ordering::Relaxed) {
+                        // ntfy sends keepalive every ~45s; reconnect only if truly silent > 90s
+                        let next_item =
+                            tokio::time::timeout(std::time::Duration::from_secs(90), stream.next())
+                                .await;
+                        match next_item {
+                            Ok(Some(Ok(chunk))) => {
+                                buf.push_str(&String::from_utf8_lossy(&chunk));
+                                while let Some(idx) = buf.find('\n') {
+                                    let line = buf[..idx].trim().to_string();
+                                    buf.drain(..=idx);
+                                    if line.is_empty() {
+                                        continue;
+                                    }
+                                    if let Ok(ev) = serde_json::from_str::<NtfyEvent>(&line) {
+                                        if ev.event == "message" {
+                                            if let Some(m) = ev.message {
+                                                self.handle_raw_message(&m).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+                        }
+                    }
+                    self.connected.store(false, Ordering::Relaxed);
+                    let _ = self.app.emit(
+                        "signaling-status",
+                        serde_json::json!({ "connected": false, "url": self.base_url }),
+                    );
+                }
+                Ok(resp) => {
+                    let msg = format!("Сервер сигналинга вернул HTTP {}", resp.status());
+                    *self.last_error.write().await = Some(msg.clone());
+                    self.connected.store(false, Ordering::Relaxed);
+                    self.log_event(msg).await;
+                }
+                Err(e) => {
+                    let msg = format!("Ошибка сигналинга: {e}");
+                    *self.last_error.write().await = Some(msg.clone());
+                    self.connected.store(false, Ordering::Relaxed);
+                    self.log_event(msg).await;
+                }
+            }
+
+            if self.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(15);
+        }
+    }
+
+    async fn handle_raw_message(&self, encoded: &str) {
+        let plain = match decrypt_payload(&self.key, encoded) {
+            Ok(p) => p,
+            Err(_) => return, // Silently ignore non-matching / stranger frames
+        };
+        let env: SignalingEnvelope = match serde_json::from_slice(&plain) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        if env.room_id != self.room.room_id {
+            return;
+        }
+        if env.from_peer_id == self.local_peer_id {
+            return;
+        }
+        if let Some(ref target) = env.to_peer_id {
+            if target != &self.local_peer_id {
+                return;
+            }
+        }
+        if self.storage.is_peer_blocked(&env.from_peer_id) {
+            return;
+        }
+
+        // Deduplicate messages
+        let now = chrono::Utc::now().timestamp_millis();
+        {
+            let mut seen = self.seen_ids.write().await;
+            if seen.contains_key(&env.id) {
+                return;
+            }
+            seen.insert(env.id.clone(), now);
+            if seen.len() > 400 {
+                let cutoff = now - 5 * 60 * 1000;
+                seen.retain(|_, ts| *ts > cutoff);
+            }
+        }
+
+        let _ = self.app.emit("signal-message", &env);
+    }
+
+    pub async fn publish(
+        &self,
+        to_peer_id: Option<String>,
+        kind: String,
+        payload: serde_json::Value,
+    ) -> Result<()> {
+        let env = SignalingEnvelope {
+            id: uuid::Uuid::new_v4().to_string(),
+            room_id: self.room.room_id.clone(),
+            from_peer_id: self.local_peer_id.clone(),
+            to_peer_id,
+            kind: kind.clone(),
+            payload,
+            ts: chrono::Utc::now().timestamp_millis(),
+        };
+        let json = serde_json::to_vec(&env)?;
+        let encrypted = encrypt_payload(&self.key, &json)?;
+        if encrypted.len() > 4000 {
+            return Err(anyhow!(
+                "Сигнальное сообщение слишком большое ({} байт)",
+                encrypted.len()
+            ));
+        }
+
+        let url = format!("{}/{}", self.base_url, self.topic);
+        let resp = self
+            .http
+            .post(&url)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(encrypted)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .context("Не удалось отправить сигнал")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err = format!("Ошибка отправки сигнала ({kind}): HTTP {status}");
+            self.log_event(err.clone()).await;
+            return Err(anyhow!("{err}"));
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}

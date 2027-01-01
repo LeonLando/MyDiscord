@@ -109,6 +109,14 @@ export interface LocalUpdateArtifact {
   notes: string;
 }
 
+export interface UpdateOffer {
+  version: string;
+  fileName: string;
+  fileSize: number;
+  sha256: string;
+  notes: string;
+}
+
 export interface PeerStatus {
   peerId: string;
   name: string;

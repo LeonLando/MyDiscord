@@ -1,0 +1,1614 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type {
+  AppSettings,
+  ChatMessage,
+  PendingPeerRequest,
+  PeerStatus,
+  ReactionInfo,
+  UpdateOffer,
+  UserProfile,
+} from "../types";
+
+export interface StreamStats {
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+}
+
+interface SignalingEnvelope {
+  id: string;
+  roomId: string;
+  fromPeerId: string;
+  toPeerId: string | null;
+  kind: string;
+  payload: any;
+  ts: number;
+}
+
+interface UseMeshOptions {
+  localPeerId: string;
+  appVersion: string;
+  profile: UserProfile | null;
+  roomId: string | null;
+  settings: AppSettings;
+  initialPeers: PeerStatus[];
+  onChatMessage: (msg: ChatMessage) => void;
+  onReaction: (reaction: ReactionInfo) => void;
+  onFileProgress: (id: string, percent: number) => void;
+  onUpdateProgress: (percent: number) => void;
+  onPeerUpdateOffer: (peerId: string, peerName: string, offer: UpdateOffer) => void;
+  onToast: (text: string, kind?: "info" | "success" | "warn" | "error") => void;
+}
+
+interface PendingFileWaiter {
+  transferId: string;
+  kind: "attachment" | "update";
+  id: string;
+  fileName: string;
+  fileSize: number;
+  expectedSha: string;
+  received: number;
+  version: string;
+  notes: string;
+  resolve: (path: string) => void;
+  reject: (err: Error) => void;
+}
+
+interface PeerConnEntry {
+  peerId: string;
+  name: string;
+  color: string;
+  pc: RTCPeerConnection;
+  chatDc: RTCDataChannel | null;
+  filesDc: RTCDataChannel | null;
+  makingOffer: boolean;
+  ignoreOffer: boolean;
+  isSettingRemoteAnswerPending: boolean;
+  audioCtx?: AudioContext;
+  gainNode?: GainNode;
+  audioEl?: HTMLAudioElement;
+  analyser?: AnalyserNode;
+  remoteAudioStream: MediaStream;
+  remoteScreenStream: MediaStream;
+  iceRestartTimer?: number;
+  pingSentAt?: number;
+  joinedAt: number;
+  appVersion: string;
+  updateOffer: UpdateOffer | null;
+  inVoice: boolean;
+  muted: boolean;
+  deafened: boolean;
+  screenSharing: boolean;
+  rttMs: number | null;
+  connectionKind: string;
+  lastError: string | null;
+  lastSeenAt: number;
+}
+
+function buildIceConfig(settings: AppSettings): RTCConfiguration {
+  const servers: RTCIceServer[] = [];
+  if (settings.networkMode !== "lan_only") {
+    for (const raw of settings.stunServers) {
+      const s = raw.trim();
+      if (s && !s.includes("nextcloud.com")) servers.push({ urls: s });
+    }
+    if (servers.length === 0) {
+      servers.push(
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun.cloudflare.com:3478" },
+        { urls: "stun:stun.sipnet.ru:3478" }
+      );
+    }
+    if (settings.turnServer && settings.turnServer.urls.trim()) {
+      servers.push({
+        urls: settings.turnServer.urls.trim(),
+        username: settings.turnServer.username || undefined,
+        credential: settings.turnServer.credential || undefined,
+      });
+    }
+  }
+  return {
+    iceServers: servers,
+    iceCandidatePoolSize: 4,
+    iceTransportPolicy: settings.networkMode === "relay_preferred" ? "relay" : "all",
+  };
+}
+
+function waitForIceGather(pc: RTCPeerConnection, timeoutMs = 1800): Promise<void> {
+  if (pc.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      pc.removeEventListener("icegatheringstatechange", onChange);
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const onChange = () => {
+      if (pc.iceGatheringState === "complete") finish();
+    };
+    const timer = window.setTimeout(finish, timeoutMs);
+    pc.addEventListener("icegatheringstatechange", onChange);
+  });
+}
+
+function resolutionConstraints(res: string, fps: number): MediaTrackConstraints {
+  const base: MediaTrackConstraints = { frameRate: { ideal: fps, max: fps } };
+  if (res === "720p") {
+    base.width = { ideal: 1280, max: 1280 };
+    base.height = { ideal: 720, max: 720 };
+  } else if (res === "1080p") {
+    base.width = { ideal: 1920, max: 1920 };
+    base.height = { ideal: 1080, max: 1080 };
+  }
+  return base;
+}
+
+function netLog(msg: string) {
+  invoke("log_network_event", { message: msg }).catch(() => {});
+}
+
+export function useMesh({
+  localPeerId,
+  appVersion,
+  profile,
+  roomId,
+  settings,
+  initialPeers,
+  onChatMessage,
+  onReaction,
+  onFileProgress,
+  onUpdateProgress,
+  onPeerUpdateOffer,
+  onToast,
+}: UseMeshOptions) {
+  const [peers, setPeers] = useState<PeerStatus[]>(initialPeers);
+  const [pendingRequests, setPendingRequests] = useState<PendingPeerRequest[]>([]);
+  const [signalingOnline, setSignalingOnline] = useState(false);
+
+  const [inVoice, setInVoice] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [deafened, setDeafened] = useState(false);
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [localSpeaking, setLocalSpeaking] = useState(false);
+  const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
+  const [remoteScreens, setRemoteScreens] = useState<Record<string, MediaStream>>({});
+  const [speakingPeers, setSpeakingPeers] = useState<Record<string, boolean>>({});
+  const [iceStates, setIceStates] = useState<Record<string, { state: string; kind: string }>>({});
+  const [streamStats, setStreamStats] = useState<Record<string, StreamStats>>({});
+
+  const entriesRef = useRef<Map<string, PeerConnEntry>>(new Map());
+  const knownPeersRef = useRef<Map<string, PeerStatus>>(new Map());
+  const pendingRef = useRef<Map<string, { req: PendingPeerRequest; remoteMeta: any }>>(new Map());
+  const fileWaitersRef = useRef<Map<string, PendingFileWaiter>>(new Map());
+  const localUpdateOfferRef = useRef<UpdateOffer | null>(null);
+  const localJoinedAtRef = useRef<number>(Date.now());
+  const localAudioRef = useRef<MediaStream | null>(null);
+  const localScreenRef = useRef<MediaStream | null>(null);
+  const localAnalyserRef = useRef<{ ctx: AudioContext; analyser: AnalyserNode } | null>(null);
+  const pttPressedRef = useRef(false);
+  const prevBytesRef = useRef<Map<string, { bytes: number; ts: number }>>(new Map());
+  const announcedRoomRef = useRef<string | null>(null);
+
+  const settingsRef = useRef(settings);
+  const profileRef = useRef(profile);
+  const roomIdRef = useRef(roomId);
+  const localPeerIdRef = useRef(localPeerId);
+  const inVoiceRef = useRef(inVoice);
+  const mutedRef = useRef(muted);
+  const deafenedRef = useRef(deafened);
+  const screenSharingRef = useRef(screenSharing);
+  const callbacksRef = useRef({
+    onChatMessage,
+    onReaction,
+    onFileProgress,
+    onUpdateProgress,
+    onPeerUpdateOffer,
+    onToast,
+  });
+
+  settingsRef.current = settings;
+  profileRef.current = profile;
+  roomIdRef.current = roomId;
+  localPeerIdRef.current = localPeerId;
+  inVoiceRef.current = inVoice;
+  mutedRef.current = muted;
+  deafenedRef.current = deafened;
+  screenSharingRef.current = screenSharing;
+  callbacksRef.current = {
+    onChatMessage,
+    onReaction,
+    onFileProgress,
+    onUpdateProgress,
+    onPeerUpdateOffer,
+    onToast,
+  };
+
+  // Seed known peers from SQLite bootstrap
+  useEffect(() => {
+    for (const p of initialPeers) {
+      if (p.peerId !== localPeerId && !knownPeersRef.current.has(p.peerId)) {
+        knownPeersRef.current.set(p.peerId, p);
+      }
+    }
+    if (initialPeers.length > 0 && entriesRef.current.size === 0) {
+      setPeers(initialPeers);
+    }
+  }, [initialPeers, localPeerId]);
+
+  // Load local update offer for P2P seeding
+  useEffect(() => {
+    invoke<UpdateOffer | null>("get_local_update_offer")
+      .then((o) => {
+        localUpdateOfferRef.current = o;
+      })
+      .catch(() => {});
+    const un = listen("local-update-changed", () => {
+      invoke<UpdateOffer | null>("get_local_update_offer")
+        .then((o) => {
+          localUpdateOfferRef.current = o;
+          if (o) {
+            for (const entry of entriesRef.current.values()) {
+              if (entry.chatDc?.readyState === "open") {
+                entry.chatDc.send(JSON.stringify({ type: "update_offer", offer: o }));
+              }
+            }
+          }
+        })
+        .catch(() => {});
+    });
+    return () => {
+      un.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
+
+  const syncPeersUI = useCallback(() => {
+    const map = new Map<string, PeerStatus>();
+    for (const [id, kp] of knownPeersRef.current.entries()) {
+      if (id === localPeerIdRef.current) continue;
+      map.set(id, { ...kp, connected: false, isCoordinator: false });
+    }
+    const candidates: Array<{ joinedAt: number; id: string }> = [
+      { joinedAt: localJoinedAtRef.current, id: localPeerIdRef.current },
+    ];
+    for (const [id, e] of entriesRef.current.entries()) {
+      const dcOpen = e.chatDc?.readyState === "open";
+      const connected = dcOpen;
+      if (connected) candidates.push({ joinedAt: e.joinedAt || Date.now(), id });
+      map.set(id, {
+        peerId: id,
+        name: e.name,
+        color: e.color,
+        connected,
+        connectionKind: connected ? e.connectionKind : e.connectionKind || "reconnecting",
+        rttMs: connected ? e.rttMs : null,
+        isCoordinator: false,
+        inVoice: connected ? e.inVoice : false,
+        muted: connected ? e.muted : false,
+        deafened: connected ? e.deafened : false,
+        screenSharing: connected ? e.screenSharing : false,
+        appVersion: e.appVersion,
+        hasUpdateVersion: e.updateOffer?.version || null,
+        joinedAt: e.joinedAt,
+        lastSeenAt: e.lastSeenAt,
+        relayUrl: null,
+        directAddrs: [],
+        lastError: e.lastError,
+      });
+    }
+    candidates.sort((a, b) => a.joinedAt - b.joinedAt || a.id.localeCompare(b.id));
+    const coordId = candidates[0]?.id || localPeerIdRef.current;
+
+    const list = Array.from(map.values()).map((p) => ({
+      ...p,
+      isCoordinator: p.peerId === coordId,
+    }));
+    list.sort((a, b) => {
+      if (a.connected !== b.connected) return a.connected ? -1 : 1;
+      if (a.inVoice !== b.inVoice) return a.inVoice ? -1 : 1;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+    setPeers(list);
+  }, []);
+
+  const applyLocalAudioEnabled = useCallback(() => {
+    const stream = localAudioRef.current;
+    if (!stream) return;
+    const s = settingsRef.current;
+    const effectivelyMuted =
+      mutedRef.current || deafenedRef.current || (s.inputMode === "ptt" && !pttPressedRef.current);
+    for (const track of stream.getAudioTracks()) {
+      track.enabled = !effectivelyMuted;
+    }
+  }, []);
+
+  const sendOverChatDc = useCallback((entry: PeerConnEntry, msg: any): boolean => {
+    if (entry.chatDc && entry.chatDc.readyState === "open") {
+      try {
+        entry.chatDc.send(JSON.stringify(msg));
+        return true;
+      } catch {}
+    }
+    return false;
+  }, []);
+
+  const sendSignalSafe = useCallback(async (toPeerId: string | null, kind: string, payload: any) => {
+    try {
+      await invoke("send_signal", { toPeerId, kind, payload });
+    } catch (e) {
+      netLog(`Ошибка отправки сигнала ${kind}: ${String(e)}`);
+    }
+  }, []);
+
+  const myHelloPayload = useCallback(() => {
+    const p = profileRef.current;
+    return {
+      peerId: localPeerIdRef.current,
+      name: p?.name || "Друг",
+      color: p?.color || "#5865F2",
+      joinedAt: localJoinedAtRef.current,
+      appVersion,
+      updateOffer: localUpdateOfferRef.current,
+      inVoice: inVoiceRef.current,
+      muted: mutedRef.current,
+      deafened: deafenedRef.current,
+      screenSharing: screenSharingRef.current,
+    };
+  }, [appVersion]);
+
+  const sendAnnounce = useCallback(
+    async (toPeerId: string | null = null, kind = "announce") => {
+      if (!profileRef.current || !roomIdRef.current) return;
+      await sendSignalSafe(toPeerId, kind, myHelloPayload());
+    },
+    [myHelloPayload, sendSignalSafe]
+  );
+
+  const destroyPeerEntry = useCallback(
+    (peerId: string, emitToast = false) => {
+      const entry = entriesRef.current.get(peerId);
+      if (!entry) return;
+      const wasConnected = entry.chatDc?.readyState === "open";
+      const name = entry.name;
+      if (entry.iceRestartTimer) window.clearTimeout(entry.iceRestartTimer);
+      try {
+        entry.chatDc?.close();
+      } catch {}
+      try {
+        entry.filesDc?.close();
+      } catch {}
+      try {
+        entry.pc.close();
+      } catch {}
+      if (entry.audioEl) {
+        entry.audioEl.pause();
+        entry.audioEl.srcObject = null;
+      }
+      if (entry.audioCtx) {
+        entry.audioCtx.close().catch(() => {});
+      }
+      entriesRef.current.delete(peerId);
+      setRemoteScreens((prev) => {
+        if (!(peerId in prev)) return prev;
+        const next = { ...prev };
+        delete next[peerId];
+        return next;
+      });
+      setSpeakingPeers((prev) => {
+        if (!(peerId in prev)) return prev;
+        const next = { ...prev };
+        delete next[peerId];
+        return next;
+      });
+      setIceStates((prev) => {
+        if (!(peerId in prev)) return prev;
+        const next = { ...prev };
+        delete next[peerId];
+        return next;
+      });
+      syncPeersUI();
+      if (wasConnected && emitToast && settingsRef.current.notifyPeerJoin) {
+        callbacksRef.current.onToast(`${name} вышел`, "info");
+      }
+    },
+    [syncPeersUI]
+  );
+
+  const attachRemoteAudio = useCallback((peerId: string, entry: PeerConnEntry, stream: MediaStream) => {
+    try {
+      if (!entry.audioCtx) {
+        const ctx = new AudioContext();
+        const src = ctx.createMediaStreamSource(stream);
+        const gain = ctx.createGain();
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        const dest = ctx.createMediaStreamDestination();
+        src.connect(gain);
+        gain.connect(analyser);
+        gain.connect(dest);
+
+        const vol = settingsRef.current.peerVolumes[peerId] ?? 1.0;
+        gain.gain.value = deafenedRef.current ? 0 : vol;
+
+        const audioEl = new Audio();
+        audioEl.autoplay = true;
+        audioEl.srcObject = dest.stream;
+        const sinkId = settingsRef.current.speakerDeviceId;
+        if (sinkId && "setSinkId" in audioEl) {
+          (audioEl as unknown as { setSinkId: (id: string) => Promise<void> })
+            .setSinkId(sinkId)
+            .catch(() => {});
+        }
+        audioEl.play().catch(() => {});
+        entry.audioCtx = ctx;
+        entry.gainNode = gain;
+        entry.analyser = analyser;
+        entry.audioEl = audioEl;
+      }
+    } catch {
+      const audioEl = new Audio();
+      audioEl.autoplay = true;
+      audioEl.srcObject = stream;
+      audioEl.muted = deafenedRef.current;
+      audioEl.volume = Math.min(1, settingsRef.current.peerVolumes[peerId] ?? 1.0);
+      audioEl.play().catch(() => {});
+      entry.audioEl = audioEl;
+    }
+  }, []);
+
+  // File sender handler over WebRTC DataChannel("files")
+  const handleFileRequest = useCallback(async (entry: PeerConnEntry, msg: any) => {
+    const dc = entry.filesDc;
+    if (!dc || dc.readyState !== "open") return;
+    const { transferId, kind, id } = msg;
+    try {
+      const meta = await invoke<{ fileName: string; fileSize: number; sha256: string } | null>(
+        "get_file_source_meta",
+        { kind, id }
+      );
+      if (!meta) {
+        dc.send(JSON.stringify({ type: "file_err", transferId, error: "Файл отсутствует у друга" }));
+        return;
+      }
+      dc.send(
+        JSON.stringify({
+          type: "file_meta",
+          transferId,
+          fileName: meta.fileName,
+          fileSize: meta.fileSize,
+          sha256: meta.sha256,
+        })
+      );
+
+      let offset = 0;
+      const chunkSize = 32 * 1024;
+      while (offset < meta.fileSize && dc.readyState === "open") {
+        // Basic backpressure control so DataChannel buffer never overflows
+        if (dc.bufferedAmount > 512 * 1024) {
+          await new Promise((r) => setTimeout(r, 20));
+          continue;
+        }
+        const chunk = await invoke<{ dataBase64: string; bytesRead: number; eof: boolean }>(
+          "read_source_chunk",
+          { kind, id, offset, length: chunkSize }
+        );
+        if (chunk.eof || chunk.bytesRead === 0) break;
+        dc.send(JSON.stringify({ type: "file_chunk", transferId, data: chunk.dataBase64 }));
+        offset += chunk.bytesRead;
+      }
+      if (dc.readyState === "open") {
+        dc.send(JSON.stringify({ type: "file_done", transferId }));
+      }
+    } catch (e) {
+      if (dc.readyState === "open") {
+        dc.send(JSON.stringify({ type: "file_err", transferId, error: String(e) }));
+      }
+    }
+  }, []);
+
+  const wireFilesDc = useCallback(
+    (entry: PeerConnEntry, dc: RTCDataChannel) => {
+      entry.filesDc = dc;
+      dc.onmessage = async (ev) => {
+        let msg: any;
+        try {
+          msg = JSON.parse(String(ev.data));
+        } catch {
+          return;
+        }
+        if (msg.type === "file_req") {
+          handleFileRequest(entry, msg);
+          return;
+        }
+        const waiter = fileWaitersRef.current.get(msg.transferId);
+        if (!waiter) return;
+
+        if (msg.type === "file_meta") {
+          waiter.fileName = msg.fileName;
+          waiter.fileSize = msg.fileSize;
+          waiter.expectedSha = msg.sha256 || waiter.expectedSha;
+          try {
+            await invoke("begin_incoming_file", {
+              transferId: waiter.transferId,
+              fileName: waiter.fileName,
+              fileSize: waiter.fileSize,
+              sha256: waiter.expectedSha,
+              isUpdate: waiter.kind === "update",
+              version: waiter.version,
+              notes: waiter.notes,
+            });
+          } catch (e) {
+            fileWaitersRef.current.delete(msg.transferId);
+            waiter.reject(new Error(String(e)));
+          }
+        } else if (msg.type === "file_chunk") {
+          try {
+            await invoke("append_incoming_file_chunk", {
+              transferId: waiter.transferId,
+              dataBase64: msg.data,
+            });
+            const approxBytes = Math.floor((msg.data.length * 3) / 4);
+            waiter.received += approxBytes;
+            const pct =
+              waiter.fileSize > 0
+                ? Math.min(99, (waiter.received / waiter.fileSize) * 100)
+                : 50;
+            if (waiter.kind === "update") {
+              callbacksRef.current.onUpdateProgress(pct);
+            } else {
+              callbacksRef.current.onFileProgress(waiter.id, pct);
+            }
+          } catch (e) {
+            fileWaitersRef.current.delete(msg.transferId);
+            waiter.reject(new Error(String(e)));
+          }
+        } else if (msg.type === "file_done") {
+          fileWaitersRef.current.delete(msg.transferId);
+          try {
+            const path = await invoke<string>("finish_incoming_file", {
+              transferId: waiter.transferId,
+              attachmentId: waiter.kind === "attachment" ? waiter.id : null,
+            });
+            if (waiter.kind === "update") {
+              callbacksRef.current.onUpdateProgress(100);
+            } else {
+              callbacksRef.current.onFileProgress(waiter.id, 100);
+            }
+            waiter.resolve(path);
+          } catch (e) {
+            waiter.reject(new Error(String(e)));
+          }
+        } else if (msg.type === "file_err") {
+          fileWaitersRef.current.delete(msg.transferId);
+          waiter.reject(new Error(msg.error || "Ошибка передачи файла"));
+        }
+      };
+    },
+    [handleFileRequest]
+  );
+
+  const wireChatDc = useCallback(
+    (entry: PeerConnEntry, dc: RTCDataChannel) => {
+      entry.chatDc = dc;
+      dc.onopen = async () => {
+        netLog(`P2P канал открыт с ${entry.name}`);
+        entry.lastError = null;
+        entry.lastSeenAt = Date.now();
+        if (entry.connectionKind === "reconnecting" || entry.connectionKind === "offline") {
+          entry.connectionKind = "direct";
+        }
+        sendOverChatDc(entry, { type: "hello", ...myHelloPayload() });
+        try {
+          const knownIds = await invoke<string[]>("get_sync_manifest");
+          sendOverChatDc(entry, { type: "sync_req", knownIds });
+        } catch {}
+        syncPeersUI();
+        if (settingsRef.current.notifyPeerJoin) {
+          callbacksRef.current.onToast(`${entry.name} подключился`, "success");
+        }
+      };
+
+      dc.onclose = () => {
+        netLog(`P2P канал закрыт с ${entry.name}`);
+        syncPeersUI();
+      };
+
+      dc.onmessage = async (ev) => {
+        let msg: any;
+        try {
+          msg = JSON.parse(String(ev.data));
+        } catch {
+          return;
+        }
+        entry.lastSeenAt = Date.now();
+
+        if (msg.type === "hello" || msg.type === "state") {
+          if (msg.name) entry.name = msg.name;
+          if (msg.color) entry.color = msg.color;
+          if (typeof msg.joinedAt === "number") entry.joinedAt = msg.joinedAt;
+          if (msg.appVersion) entry.appVersion = msg.appVersion;
+          if (typeof msg.inVoice === "boolean") entry.inVoice = msg.inVoice;
+          if (typeof msg.muted === "boolean") entry.muted = msg.muted;
+          if (typeof msg.deafened === "boolean") entry.deafened = msg.deafened;
+          if (typeof msg.screenSharing === "boolean") entry.screenSharing = msg.screenSharing;
+          if (msg.updateOffer) {
+            entry.updateOffer = msg.updateOffer;
+            callbacksRef.current.onPeerUpdateOffer(entry.peerId, entry.name, msg.updateOffer);
+          }
+          knownPeersRef.current.set(entry.peerId, {
+            ...(knownPeersRef.current.get(entry.peerId) || ({} as PeerStatus)),
+            peerId: entry.peerId,
+            name: entry.name,
+            color: entry.color,
+            connected: true,
+            connectionKind: entry.connectionKind,
+            rttMs: entry.rttMs,
+            isCoordinator: false,
+            inVoice: entry.inVoice,
+            muted: entry.muted,
+            deafened: entry.deafened,
+            screenSharing: entry.screenSharing,
+            appVersion: entry.appVersion,
+            hasUpdateVersion: entry.updateOffer?.version || null,
+            joinedAt: entry.joinedAt,
+            lastSeenAt: entry.lastSeenAt,
+            relayUrl: null,
+            directAddrs: [],
+          });
+          invoke("upsert_known_peer", {
+            peerId: entry.peerId,
+            name: entry.name,
+            color: entry.color,
+          }).catch(() => {});
+          syncPeersUI();
+        } else if (msg.type === "ping") {
+          sendOverChatDc(entry, { type: "pong", sentAt: msg.sentAt });
+        } else if (msg.type === "pong") {
+          if (typeof msg.sentAt === "number") {
+            entry.rttMs = Math.max(1, Date.now() - msg.sentAt);
+            syncPeersUI();
+          }
+        } else if (msg.type === "chat" && msg.message) {
+          const added = await invoke<boolean>("persist_incoming_message", {
+            message: msg.message,
+          }).catch(() => false);
+          if (added) callbacksRef.current.onChatMessage(msg.message);
+        } else if (msg.type === "reaction" && msg.reaction) {
+          const added = await invoke<boolean>("persist_incoming_reaction", {
+            reaction: msg.reaction,
+          }).catch(() => false);
+          if (added) callbacksRef.current.onReaction(msg.reaction);
+        } else if (msg.type === "sync_req") {
+          const bundle = await invoke<{ messages: ChatMessage[]; reactions: ReactionInfo[] }>(
+            "get_sync_bundle",
+            { knownIds: msg.knownIds || [] }
+          ).catch(() => ({ messages: [], reactions: [] }));
+          if (bundle.messages.length > 0 || bundle.reactions.length > 0) {
+            sendOverChatDc(entry, {
+              type: "sync_res",
+              messages: bundle.messages,
+              reactions: bundle.reactions,
+            });
+          }
+        } else if (msg.type === "sync_res") {
+          for (const m of msg.messages || []) {
+            const added = await invoke<boolean>("persist_incoming_message", { message: m }).catch(
+              () => false
+            );
+            if (added) callbacksRef.current.onChatMessage(m);
+          }
+          for (const r of msg.reactions || []) {
+            const added = await invoke<boolean>("persist_incoming_reaction", {
+              reaction: r,
+            }).catch(() => false);
+            if (added) callbacksRef.current.onReaction(r);
+          }
+        } else if (msg.type === "update_offer" && msg.offer) {
+          entry.updateOffer = msg.offer;
+          callbacksRef.current.onPeerUpdateOffer(entry.peerId, entry.name, msg.offer);
+          syncPeersUI();
+        } else if (msg.type === "rtc_desc" && msg.description) {
+          // Fast renegotiation for voice & screen share directly over P2P DataChannel!
+          await handleRemoteDescription(entry, msg.description);
+        } else if (msg.type === "rtc_ice" && msg.candidate) {
+          try {
+            await entry.pc.addIceCandidate(msg.candidate);
+          } catch {}
+        } else if (msg.type === "leave") {
+          destroyPeerEntry(entry.peerId, true);
+        }
+      };
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [destroyPeerEntry, myHelloPayload, sendOverChatDc, syncPeersUI]
+  );
+
+  const handleRemoteDescription = useCallback(
+    async (entry: PeerConnEntry, desc: RTCSessionDescriptionInit) => {
+      const pc = entry.pc;
+      const polite = localPeerIdRef.current > entry.peerId;
+      try {
+        const readyForOffer =
+          !entry.makingOffer &&
+          (pc.signalingState === "stable" || entry.isSettingRemoteAnswerPending);
+        const offerCollision = desc.type === "offer" && !readyForOffer;
+        entry.ignoreOffer = !polite && offerCollision;
+        if (entry.ignoreOffer) return;
+
+        entry.isSettingRemoteAnswerPending = desc.type === "answer";
+        await pc.setRemoteDescription(desc);
+        entry.isSettingRemoteAnswerPending = false;
+
+        if (desc.type === "offer") {
+          await pc.setLocalDescription();
+          if (entry.chatDc?.readyState === "open") {
+            sendOverChatDc(entry, { type: "rtc_desc", description: pc.localDescription });
+          } else {
+            await waitForIceGather(pc, 1800);
+            await sendSignalSafe(entry.peerId, "rtc_answer", {
+              description: pc.localDescription,
+            });
+          }
+        }
+      } catch (e) {
+        netLog(`SDP ошибка (${entry.name}): ${String(e)}`);
+      }
+    },
+    [sendOverChatDc, sendSignalSafe]
+  );
+
+  const ensurePeerEntry = useCallback(
+    (peerId: string, name = "Друг", color = "#5865F2", isInitiator = false): PeerConnEntry => {
+      const existing = entriesRef.current.get(peerId);
+      if (existing) {
+        if (name && name !== "Друг") existing.name = name;
+        if (color) existing.color = color;
+        return existing;
+      }
+
+      const pc = new RTCPeerConnection(buildIceConfig(settingsRef.current));
+      const entry: PeerConnEntry = {
+        peerId,
+        name,
+        color,
+        pc,
+        chatDc: null,
+        filesDc: null,
+        makingOffer: false,
+        ignoreOffer: false,
+        isSettingRemoteAnswerPending: false,
+        remoteAudioStream: new MediaStream(),
+        remoteScreenStream: new MediaStream(),
+        joinedAt: Date.now(),
+        appVersion: "",
+        updateOffer: null,
+        inVoice: false,
+        muted: false,
+        deafened: false,
+        screenSharing: false,
+        rttMs: null,
+        connectionKind: "reconnecting",
+        lastError: null,
+        lastSeenAt: Date.now(),
+      };
+      entriesRef.current.set(peerId, entry);
+
+      // Attach local audio/screen tracks if already active
+      if (localAudioRef.current) {
+        for (const track of localAudioRef.current.getAudioTracks()) {
+          pc.addTrack(track, localAudioRef.current);
+        }
+      }
+      if (localScreenRef.current) {
+        for (const track of localScreenRef.current.getTracks()) {
+          pc.addTrack(track, localScreenRef.current);
+        }
+      }
+
+      if (isInitiator) {
+        wireChatDc(entry, pc.createDataChannel("chat", { ordered: true }));
+        wireFilesDc(entry, pc.createDataChannel("files", { ordered: true }));
+      } else {
+        pc.ondatachannel = (ev) => {
+          if (ev.channel.label === "chat") wireChatDc(entry, ev.channel);
+          else if (ev.channel.label === "files") wireFilesDc(entry, ev.channel);
+        };
+      }
+
+      // Send trickle ICE only when DataChannel is already open (zero ntfy spam!)
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && entry.chatDc?.readyState === "open") {
+          sendOverChatDc(entry, { type: "rtc_ice", candidate: ev.candidate });
+        }
+      };
+
+      pc.onnegotiationneeded = async () => {
+        // Initial connection offer is handled explicitly with bundled ICE over signaling
+        if (!entry.chatDc || entry.chatDc.readyState !== "open") return;
+        try {
+          entry.makingOffer = true;
+          await pc.setLocalDescription();
+          sendOverChatDc(entry, { type: "rtc_desc", description: pc.localDescription });
+        } catch {
+        } finally {
+          entry.makingOffer = false;
+        }
+      };
+
+      pc.ontrack = (ev) => {
+        const track = ev.track;
+        if (track.kind === "audio") {
+          const incomingStream = ev.streams[0];
+          const isScreenAudio = incomingStream && incomingStream.getVideoTracks().length > 0;
+          if (isScreenAudio) {
+            entry.remoteScreenStream.addTrack(track);
+            setRemoteScreens((prev) => ({
+              ...prev,
+              [peerId]: new MediaStream(entry.remoteScreenStream.getTracks()),
+            }));
+          } else {
+            entry.remoteAudioStream.addTrack(track);
+            attachRemoteAudio(peerId, entry, entry.remoteAudioStream);
+          }
+        } else if (track.kind === "video") {
+          entry.remoteScreenStream = ev.streams[0] || new MediaStream([track]);
+          setRemoteScreens((prev) => ({
+            ...prev,
+            [peerId]: new MediaStream(entry.remoteScreenStream.getTracks()),
+          }));
+          track.onended = () => {
+            entry.remoteScreenStream.removeTrack(track);
+            setRemoteScreens((prev) => {
+              const next = { ...prev };
+              if (entry.remoteScreenStream.getVideoTracks().length === 0) {
+                delete next[peerId];
+              } else {
+                next[peerId] = new MediaStream(entry.remoteScreenStream.getTracks());
+              }
+              return next;
+            });
+          };
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        const st = pc.iceConnectionState;
+        setIceStates((prev) => ({
+          ...prev,
+          [peerId]: { state: st, kind: prev[peerId]?.kind || "" },
+        }));
+
+        if (st === "connected" || st === "completed") {
+          if (entry.iceRestartTimer) {
+            window.clearTimeout(entry.iceRestartTimer);
+            entry.iceRestartTimer = undefined;
+          }
+          entry.lastError = null;
+          pc.getStats()
+            .then((stats) => {
+              let candType = "";
+              let activePair: Record<string, unknown> | null = null;
+              stats.forEach((report) => {
+                if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
+                  activePair = report as Record<string, unknown>;
+                }
+              });
+              if (activePair && typeof activePair["remoteCandidateId"] === "string") {
+                const rc = stats.get(activePair["remoteCandidateId"] as string) as
+                  | { candidateType?: string; address?: string }
+                  | undefined;
+                if (rc?.candidateType) candType = rc.candidateType;
+                if (rc?.candidateType === "relay") entry.connectionKind = "relay";
+                else if (rc?.candidateType === "host") entry.connectionKind = "lan";
+                else entry.connectionKind = "direct";
+              } else {
+                entry.connectionKind = "direct";
+              }
+              setIceStates((prev) => ({ ...prev, [peerId]: { state: st, kind: candType } }));
+              syncPeersUI();
+            })
+            .catch(() => {});
+        } else if (st === "failed" || st === "disconnected") {
+          if (st === "failed") {
+            entry.lastError = "Прямое соединение не пробилось (жёсткий NAT) — чат работает через релей";
+            entry.connectionKind = "offline";
+            netLog(`ICE failed для ${entry.name}`);
+            syncPeersUI();
+          }
+          if (!entry.iceRestartTimer && entry.chatDc?.readyState === "open") {
+            entry.iceRestartTimer = window.setTimeout(() => {
+              entry.iceRestartTimer = undefined;
+              if (pc.connectionState !== "closed" && typeof pc.restartIce === "function") {
+                pc.restartIce();
+              }
+            }, 3000);
+          }
+        }
+      };
+
+      syncPeersUI();
+      return entry;
+    },
+    [attachRemoteAudio, sendOverChatDc, syncPeersUI, wireChatDc, wireFilesDc]
+  );
+
+  const initiateBundledOffer = useCallback(
+    async (peerId: string, name: string, color: string) => {
+      destroyPeerEntry(peerId, false);
+      const entry = ensurePeerEntry(peerId, name, color, true);
+      try {
+        entry.makingOffer = true;
+        const offer = await entry.pc.createOffer();
+        await entry.pc.setLocalDescription(offer);
+        await waitForIceGather(entry.pc, 1800);
+        netLog(`Отправлен WebRTC Offer → ${name}`);
+        await sendSignalSafe(peerId, "rtc_offer", {
+          description: entry.pc.localDescription,
+          meta: myHelloPayload(),
+        });
+      } catch (e) {
+        netLog(`Ошибка создания Offer для ${name}: ${String(e)}`);
+        entry.lastError = String(e);
+        syncPeersUI();
+      } finally {
+        entry.makingOffer = false;
+      }
+    },
+    [destroyPeerEntry, ensurePeerEntry, myHelloPayload, sendSignalSafe, syncPeersUI]
+  );
+
+  // Listen to backend E2E encrypted signaling events (ntfy.sh)
+  useEffect(() => {
+    const u1 = listen<{ connected: boolean }>("signaling-status", (ev) => {
+      setSignalingOnline(ev.payload.connected);
+      if (ev.payload.connected && roomIdRef.current && announcedRoomRef.current !== roomIdRef.current) {
+        announcedRoomRef.current = roomIdRef.current;
+        sendAnnounce(null, "announce");
+      }
+    });
+
+    const u2 = listen<SignalingEnvelope>("signal-message", async (ev) => {
+      const env = ev.payload;
+      const fromId = env.fromPeerId;
+      if (!fromId || fromId === localPeerIdRef.current) return;
+
+      const blocked = await invoke<boolean>("is_peer_blocked", { peerId: fromId }).catch(() => false);
+      if (blocked) return;
+
+      if (env.kind === "announce" || env.kind === "announce_ack") {
+        const meta = env.payload || {};
+        const name = meta.name || "Друг";
+        const color = meta.color || "#5865F2";
+
+        const trusted = await invoke<boolean>("is_peer_trusted", { peerId: fromId }).catch(() => false);
+        if (!trusted && settingsRef.current.requireApproval && env.kind === "announce") {
+          netLog(`Запрос на вход от «${name}» — ждём подтверждения`);
+          const req: PendingPeerRequest = {
+            peerId: fromId,
+            name,
+            color,
+            requestedAt: Date.now(),
+          };
+          pendingRef.current.set(fromId, { req, remoteMeta: meta });
+          setPendingRequests(Array.from(pendingRef.current.values()).map((v) => v.req));
+          await sendSignalSafe(fromId, "waiting_approval", { name: profileRef.current?.name || "" });
+          return;
+        }
+
+        await invoke("upsert_known_peer", { peerId: fromId, name, color }).catch(() => {});
+        knownPeersRef.current.set(fromId, {
+          ...(knownPeersRef.current.get(fromId) || ({} as PeerStatus)),
+          peerId: fromId,
+          name,
+          color,
+          connected: false,
+          connectionKind: "reconnecting",
+          rttMs: null,
+          isCoordinator: false,
+          inVoice: !!meta.inVoice,
+          muted: !!meta.muted,
+          deafened: !!meta.deafened,
+          screenSharing: !!meta.screenSharing,
+          appVersion: meta.appVersion || "",
+          hasUpdateVersion: meta.updateOffer?.version || null,
+          joinedAt: meta.joinedAt || Date.now(),
+          lastSeenAt: Date.now(),
+          relayUrl: null,
+          directAddrs: [],
+        });
+        syncPeersUI();
+
+        if (env.kind === "announce") {
+          await sendAnnounce(fromId, "announce_ack");
+        }
+
+        // Deterministic single initiator avoids dual-dial collision!
+        const existing = entriesRef.current.get(fromId);
+        const alreadyOpen = existing?.chatDc?.readyState === "open";
+        if (!alreadyOpen && localPeerIdRef.current < fromId) {
+          await initiateBundledOffer(fromId, name, color);
+        }
+      } else if (env.kind === "waiting_approval") {
+        const known = knownPeersRef.current.get(fromId);
+        if (known) {
+          knownPeersRef.current.set(fromId, {
+            ...known,
+            connectionKind: "waiting_approval",
+          });
+          syncPeersUI();
+        }
+      } else if (env.kind === "approval_rejected") {
+        callbacksRef.current.onToast("Владелец комнаты отклонил ваш запрос на вход", "warn");
+      } else if (env.kind === "rtc_offer" && env.payload?.description) {
+        const meta = env.payload.meta || {};
+        const name = meta.name || knownPeersRef.current.get(fromId)?.name || "Друг";
+        const color = meta.color || knownPeersRef.current.get(fromId)?.color || "#5865F2";
+        const trusted = await invoke<boolean>("is_peer_trusted", { peerId: fromId }).catch(
+          () => false
+        );
+        if (!trusted && settingsRef.current.requireApproval) {
+          netLog(`Offer от неподтверждённого пира «${name}» отложен до одобрения`);
+          const req: PendingPeerRequest = {
+            peerId: fromId,
+            name,
+            color,
+            requestedAt: Date.now(),
+          };
+          pendingRef.current.set(fromId, { req, remoteMeta: meta });
+          setPendingRequests(Array.from(pendingRef.current.values()).map((v) => v.req));
+          await sendSignalSafe(fromId, "waiting_approval", { name: profileRef.current?.name || "" });
+          return;
+        }
+        await invoke("upsert_known_peer", { peerId: fromId, name, color }).catch(() => {});
+        netLog(`Получен WebRTC Offer от ${name}`);
+        destroyPeerEntry(fromId, false);
+        const entry = ensurePeerEntry(fromId, name, color, false);
+        await entry.pc.setRemoteDescription(env.payload.description);
+        await entry.pc.setLocalDescription();
+        await waitForIceGather(entry.pc, 1800);
+        await sendSignalSafe(fromId, "rtc_answer", {
+          description: entry.pc.localDescription,
+          meta: myHelloPayload(),
+        });
+      } else if (env.kind === "rtc_answer" && env.payload?.description) {
+        const entry = entriesRef.current.get(fromId);
+        if (entry && entry.pc.signalingState === "have-local-offer") {
+          netLog(`Получен WebRTC Answer от ${entry.name}`);
+          await entry.pc.setRemoteDescription(env.payload.description).catch((e) => {
+            netLog(`Ошибка установки Answer: ${String(e)}`);
+          });
+        }
+      } else if (env.kind === "chat_fallback" && env.payload?.message) {
+        const added = await invoke<boolean>("persist_incoming_message", {
+          message: env.payload.message,
+        }).catch(() => false);
+        if (added) callbacksRef.current.onChatMessage(env.payload.message);
+      } else if (env.kind === "reaction_fallback" && env.payload?.reaction) {
+        const added = await invoke<boolean>("persist_incoming_reaction", {
+          reaction: env.payload.reaction,
+        }).catch(() => false);
+        if (added) callbacksRef.current.onReaction(env.payload.reaction);
+      } else if (env.kind === "leave") {
+        destroyPeerEntry(fromId, true);
+      }
+    });
+
+    return () => {
+      u1.then((fn) => fn()).catch(() => {});
+      u2.then((fn) => fn()).catch(() => {});
+    };
+  }, [
+    destroyPeerEntry,
+    ensurePeerEntry,
+    initiateBundledOffer,
+    myHelloPayload,
+    sendAnnounce,
+    sendSignalSafe,
+    syncPeersUI,
+  ]);
+
+  // Ping loop over direct WebRTC DataChannel (zero ntfy traffic!)
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      for (const entry of entriesRef.current.values()) {
+        if (entry.chatDc?.readyState === "open") {
+          entry.chatDc.send(JSON.stringify({ type: "ping", sentAt: now }));
+        }
+      }
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Apply per-peer volume and deafen live
+  useEffect(() => {
+    for (const [peerId, entry] of entriesRef.current.entries()) {
+      const vol = settings.peerVolumes[peerId] ?? 1.0;
+      if (entry.gainNode) {
+        entry.gainNode.gain.value = deafened ? 0 : vol;
+      } else if (entry.audioEl) {
+        entry.audioEl.muted = deafened;
+        entry.audioEl.volume = Math.min(1, vol);
+      }
+      if (entry.audioEl && settings.speakerDeviceId && "setSinkId" in entry.audioEl) {
+        (entry.audioEl as unknown as { setSinkId: (id: string) => Promise<void> })
+          .setSinkId(settings.speakerDeviceId)
+          .catch(() => {});
+      }
+    }
+  }, [settings.peerVolumes, settings.speakerDeviceId, deafened]);
+
+  useEffect(() => {
+    applyLocalAudioEnabled();
+  }, [muted, deafened, settings.inputMode, applyLocalAudioEnabled]);
+
+  // Push-to-Talk key listener
+  useEffect(() => {
+    if (!inVoice || settings.inputMode !== "ptt") return;
+    const onDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.code === settings.pttKey && !pttPressedRef.current) {
+        pttPressedRef.current = true;
+        applyLocalAudioEnabled();
+      }
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.code === settings.pttKey) {
+        pttPressedRef.current = false;
+        applyLocalAudioEnabled();
+      }
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+    };
+  }, [inVoice, settings.inputMode, settings.pttKey, applyLocalAudioEnabled]);
+
+  // Speaking detector loop
+  useEffect(() => {
+    if (!inVoice) {
+      setLocalSpeaking(false);
+      return;
+    }
+    const id = window.setInterval(() => {
+      if (localAnalyserRef.current && !mutedRef.current && !deafenedRef.current) {
+        const { analyser } = localAnalyserRef.current;
+        const buf = new Uint8Array(analyser.frequencyBinCount);
+        analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / buf.length);
+        const speaking =
+          settingsRef.current.inputMode === "ptt"
+            ? pttPressedRef.current && rms > 0.015
+            : rms > settingsRef.current.vadThreshold;
+        setLocalSpeaking(speaking);
+      } else {
+        setLocalSpeaking(false);
+      }
+
+      const next: Record<string, boolean> = {};
+      for (const [peerId, entry] of entriesRef.current.entries()) {
+        if (!entry.analyser) continue;
+        const buf = new Uint8Array(entry.analyser.frequencyBinCount);
+        entry.analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128;
+          sum += v * v;
+        }
+        next[peerId] = Math.sqrt(sum / buf.length) > 0.035;
+      }
+      setSpeakingPeers(next);
+    }, 120);
+    return () => window.clearInterval(id);
+  }, [inVoice]);
+
+  // Optional stream stats
+  useEffect(() => {
+    if (!inVoice || !settings.showStreamStats) return;
+    const id = window.setInterval(async () => {
+      const next: Record<string, StreamStats> = {};
+      for (const [peerId, entry] of entriesRef.current.entries()) {
+        try {
+          const report = await entry.pc.getStats();
+          report.forEach((stat: any) => {
+            if (stat.type === "inbound-rtp" && stat.kind === "video") {
+              const now = performance.now();
+              const prev = prevBytesRef.current.get(peerId);
+              let bitrate = 0;
+              if (prev && now > prev.ts) {
+                bitrate = Math.round(((stat.bytesReceived - prev.bytes) * 8) / (now - prev.ts));
+              }
+              prevBytesRef.current.set(peerId, { bytes: stat.bytesReceived || 0, ts: now });
+              next[peerId] = {
+                width: stat.frameWidth || 0,
+                height: stat.frameHeight || 0,
+                fps: Math.round(stat.framesPerSecond || 0),
+                bitrateKbps: bitrate,
+              };
+            }
+          });
+        } catch {}
+      }
+      setStreamStats(next);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [inVoice, settings.showStreamStats]);
+
+  // Public actions
+  const broadcastChatMessage = useCallback(
+    (message: ChatMessage) => {
+      const wire = {
+        ...message,
+        attachments: message.attachments.map((a) => ({ ...a, localPath: null })),
+      };
+      let anyDirect = false;
+      for (const entry of entriesRef.current.values()) {
+        if (sendOverChatDc(entry, { type: "chat", message: wire })) {
+          anyDirect = true;
+        }
+      }
+      // Emergency fallback via E2E encrypted ntfy.sh if no direct DataChannel is open
+      if (!anyDirect) {
+        sendSignalSafe(null, "chat_fallback", { message: wire });
+      }
+    },
+    [sendOverChatDc, sendSignalSafe]
+  );
+
+  const broadcastReaction = useCallback(
+    (reaction: ReactionInfo) => {
+      let anyDirect = false;
+      for (const entry of entriesRef.current.values()) {
+        if (sendOverChatDc(entry, { type: "reaction", reaction })) {
+          anyDirect = true;
+        }
+      }
+      if (!anyDirect) {
+        sendSignalSafe(null, "reaction_fallback", { reaction });
+      }
+    },
+    [sendOverChatDc, sendSignalSafe]
+  );
+
+  const broadcastVoiceState = useCallback(() => {
+    const payload = { type: "state", ...myHelloPayload() };
+    for (const entry of entriesRef.current.values()) {
+      sendOverChatDc(entry, payload);
+    }
+  }, [myHelloPayload, sendOverChatDc]);
+
+  const reconnectAll = useCallback(async () => {
+    announcedRoomRef.current = roomIdRef.current;
+    await sendAnnounce(null, "announce");
+  }, [sendAnnounce]);
+
+  const resolvePending = useCallback(
+    async (peerId: string, action: "approve" | "reject" | "block") => {
+      const item = pendingRef.current.get(peerId);
+      pendingRef.current.delete(peerId);
+      setPendingRequests(Array.from(pendingRef.current.values()).map((v) => v.req));
+      if (!item) return;
+
+      if (action === "approve") {
+        await invoke("upsert_known_peer", {
+          peerId,
+          name: item.req.name,
+          color: item.req.color,
+        }).catch(() => {});
+        await sendAnnounce(peerId, "announce_ack");
+        if (localPeerIdRef.current < peerId) {
+          // Give friend a moment to process announce_ack and mark us trusted before rtc_offer arrives
+          await new Promise((r) => setTimeout(r, 450));
+          await initiateBundledOffer(peerId, item.req.name, item.req.color);
+        }
+      } else if (action === "block") {
+        await invoke("block_peer", { peerId, name: item.req.name }).catch(() => {});
+        await sendSignalSafe(peerId, "approval_rejected", {});
+        destroyPeerEntry(peerId, false);
+      } else {
+        await sendSignalSafe(peerId, "approval_rejected", {});
+      }
+    },
+    [destroyPeerEntry, initiateBundledOffer, sendAnnounce, sendSignalSafe]
+  );
+
+  const disconnectPeer = useCallback(
+    (peerId: string) => {
+      destroyPeerEntry(peerId, false);
+      knownPeersRef.current.delete(peerId);
+      syncPeersUI();
+    },
+    [destroyPeerEntry, syncPeersUI]
+  );
+
+  const downloadViaP2P = useCallback(
+    (
+      peerId: string,
+      kind: "attachment" | "update",
+      id: string,
+      fileName: string,
+      fileSize: number,
+      expectedSha: string,
+      version = "",
+      notes = ""
+    ): Promise<string> => {
+      const entry = entriesRef.current.get(peerId);
+      if (!entry || !entry.filesDc || entry.filesDc.readyState !== "open") {
+        return Promise.reject(new Error("Прямой P2P-канал с другом не открыт"));
+      }
+      const transferId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      return new Promise((resolve, reject) => {
+        fileWaitersRef.current.set(transferId, {
+          transferId,
+          kind,
+          id,
+          fileName,
+          fileSize,
+          expectedSha,
+          received: 0,
+          version,
+          notes,
+          resolve,
+          reject,
+        });
+        entry.filesDc!.send(JSON.stringify({ type: "file_req", transferId, kind, id }));
+      });
+    },
+    []
+  );
+
+  const downloadAttachment = useCallback(
+    async (att: { id: string; sourcePeerId: string; fileName: string; fileSize: number; sha256: string }) => {
+      // Try original sender first, then any open peer
+      const candidates = [
+        att.sourcePeerId,
+        ...Array.from(entriesRef.current.keys()).filter((id) => id !== att.sourcePeerId),
+      ];
+      let lastErr = new Error("Никто из друзей с этим файлом сейчас не в сети");
+      for (const pid of candidates) {
+        const entry = entriesRef.current.get(pid);
+        if (!entry || entry.filesDc?.readyState !== "open") continue;
+        try {
+          return await downloadViaP2P(
+            pid,
+            "attachment",
+            att.id,
+            att.fileName,
+            att.fileSize,
+            att.sha256
+          );
+        } catch (e) {
+          lastErr = e instanceof Error ? e : new Error(String(e));
+        }
+      }
+      throw lastErr;
+    },
+    [downloadViaP2P]
+  );
+
+  const getPeerUpdateOffers = useCallback(() => {
+    const out: Array<{ peerId: string; peerName: string; offer: UpdateOffer }> = [];
+    for (const [id, entry] of entriesRef.current.entries()) {
+      if (entry.chatDc?.readyState === "open" && entry.updateOffer) {
+        out.push({ peerId: id, peerName: entry.name, offer: entry.updateOffer });
+      }
+    }
+    return out;
+  }, []);
+
+  const joinVoice = useCallback(async () => {
+    try {
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: settingsRef.current.echoCancellation,
+        noiseSuppression: settingsRef.current.noiseSuppression,
+        autoGainControl: settingsRef.current.autoGainControl,
+      };
+      if (settingsRef.current.micDeviceId) {
+        audioConstraints.deviceId = { ideal: settingsRef.current.micDeviceId };
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraints,
+        video: false,
+      });
+      localAudioRef.current = stream;
+
+      const ctx = new AudioContext();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      localAnalyserRef.current = { ctx, analyser };
+
+      setInVoice(true);
+      inVoiceRef.current = true;
+      applyLocalAudioEnabled();
+
+      // Add mic track to all already-open peer connections (renegotiates over DataChannel!)
+      for (const entry of entriesRef.current.values()) {
+        for (const track of stream.getAudioTracks()) {
+          entry.pc.addTrack(track, stream);
+        }
+      }
+      broadcastVoiceState();
+      callbacksRef.current.onToast("Вы вошли в голосовой канал", "success");
+    } catch (e) {
+      callbacksRef.current.onToast(`Нет доступа к микрофону: ${String(e)}`, "error");
+    }
+  }, [applyLocalAudioEnabled, broadcastVoiceState]);
+
+  const stopScreenShare = useCallback(() => {
+    const stream = localScreenRef.current;
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        for (const entry of entriesRef.current.values()) {
+          const sender = entry.pc.getSenders().find((s) => s.track === track);
+          if (sender) {
+            try {
+              entry.pc.removeTrack(sender);
+            } catch {}
+          }
+        }
+        track.stop();
+      }
+    }
+    localScreenRef.current = null;
+    setLocalScreenStream(null);
+    setScreenSharing(false);
+    screenSharingRef.current = false;
+    broadcastVoiceState();
+  }, [broadcastVoiceState]);
+
+  const leaveVoice = useCallback(() => {
+    if (screenSharingRef.current) stopScreenShare();
+    if (localAudioRef.current) {
+      for (const track of localAudioRef.current.getTracks()) {
+        for (const entry of entriesRef.current.values()) {
+          const sender = entry.pc.getSenders().find((s) => s.track === track);
+          if (sender) {
+            try {
+              entry.pc.removeTrack(sender);
+            } catch {}
+          }
+        }
+        track.stop();
+      }
+      localAudioRef.current = null;
+    }
+    if (localAnalyserRef.current) {
+      localAnalyserRef.current.ctx.close().catch(() => {});
+      localAnalyserRef.current = null;
+    }
+    setInVoice(false);
+    inVoiceRef.current = false;
+    setLocalSpeaking(false);
+    broadcastVoiceState();
+  }, [broadcastVoiceState, stopScreenShare]);
+
+  const toggleMute = useCallback(() => {
+    const next = !mutedRef.current;
+    setMuted(next);
+    mutedRef.current = next;
+    applyLocalAudioEnabled();
+    broadcastVoiceState();
+  }, [applyLocalAudioEnabled, broadcastVoiceState]);
+
+  const toggleDeafen = useCallback(() => {
+    const next = !deafenedRef.current;
+    setDeafened(next);
+    deafenedRef.current = next;
+    applyLocalAudioEnabled();
+    broadcastVoiceState();
+  }, [applyLocalAudioEnabled, broadcastVoiceState]);
+
+  const toggleScreenShare = useCallback(async () => {
+    if (screenSharingRef.current) {
+      stopScreenShare();
+      callbacksRef.current.onToast("Показ экрана остановлен", "info");
+      return;
+    }
+    if (!inVoiceRef.current) {
+      await joinVoice();
+      if (!inVoiceRef.current) return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: resolutionConstraints(
+          settingsRef.current.screenResolution,
+          settingsRef.current.screenFps
+        ),
+        audio: settingsRef.current.screenShareAudio,
+      });
+      localScreenRef.current = stream;
+      setLocalScreenStream(stream);
+      setScreenSharing(true);
+      screenSharingRef.current = true;
+
+      for (const track of stream.getTracks()) {
+        if (track.kind === "video") {
+          track.onended = () => stopScreenShare();
+        }
+        for (const entry of entriesRef.current.values()) {
+          const sender = entry.pc.addTrack(track, stream);
+          if (track.kind === "video") {
+            const params = sender.getParameters();
+            if (!params.encodings || params.encodings.length === 0) {
+              params.encodings = [{}];
+            }
+            params.encodings[0].maxBitrate =
+              settingsRef.current.screenResolution === "720p" ? 3_000_000 : 6_000_000;
+            sender.setParameters(params).catch(() => {});
+          }
+        }
+      }
+      broadcastVoiceState();
+      callbacksRef.current.onToast("Показ экрана запущен", "success");
+    } catch {
+      callbacksRef.current.onToast("Не удалось запустить показ экрана", "warn");
+    }
+  }, [broadcastVoiceState, joinVoice, stopScreenShare]);
+
+  const restartPeerIce = useCallback((peerId: string) => {
+    const entry = entriesRef.current.get(peerId);
+    if (entry && typeof entry.pc.restartIce === "function") {
+      entry.pc.restartIce();
+      callbacksRef.current.onToast("Переподключаем голос...", "info");
+    } else {
+      sendAnnounce(null, "announce");
+    }
+  }, [sendAnnounce]);
+
+  const resetForRoom = useCallback(() => {
+    for (const id of Array.from(entriesRef.current.keys())) {
+      destroyPeerEntry(id, false);
+    }
+    knownPeersRef.current.clear();
+    pendingRef.current.clear();
+    setPendingRequests([]);
+    setPeers([]);
+    announcedRoomRef.current = null;
+  }, [destroyPeerEntry]);
+
+  return {
+    peers,
+    pendingRequests,
+    signalingOnline,
+    inVoice,
+    muted,
+    deafened,
+    screenSharing,
+    localSpeaking,
+    localScreenStream,
+    remoteScreens,
+    speakingPeers,
+    iceStates,
+    streamStats,
+    joinVoice,
+    leaveVoice,
+    toggleMute,
+    toggleDeafen,
+    toggleScreenShare,
+    stopScreenShare,
+    restartPeerIce,
+    broadcastChatMessage,
+    broadcastReaction,
+    reconnectAll,
+    resolvePending,
+    disconnectPeer,
+    downloadViaP2P,
+    downloadAttachment,
+    getPeerUpdateOffers,
+    resetForRoom,
+  };
+}

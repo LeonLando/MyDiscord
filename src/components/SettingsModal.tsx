@@ -22,6 +22,7 @@ import {
   type BlockedPeer,
   type LocalUpdateArtifact,
   type NetworkDiagnostics,
+  type PeerStatus,
   type PendingPeerRequest,
   type UpdateCheckResult,
   type UserProfile,
@@ -38,6 +39,7 @@ interface SettingsModalProps {
   checkingUpdate: boolean;
   pendingRequests: PendingPeerRequest[];
   blockedPeers: BlockedPeer[];
+  peers: PeerStatus[];
   onSaveProfile: (name: string, color: string) => Promise<void>;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onCheckUpdates: () => Promise<void>;
@@ -60,6 +62,7 @@ export function SettingsModal({
   checkingUpdate,
   pendingRequests,
   blockedPeers,
+  peers,
   onSaveProfile,
   onSaveSettings,
   onCheckUpdates,
@@ -551,32 +554,32 @@ export function SettingsModal({
                 <h3 className="settings-section-title">Сеть, обход проблем и диагностика</h3>
 
                 <div className="info-box">
-                  Как программа держит связь максимально стабильно: сначала пробует <strong>прямо в локальной сети (или Radmin VPN)</strong>, затем <strong>напрямую через интернет (IPv6 / IPv4)</strong>, а если провайдер режет — автоматически переключается на <strong>Relay</strong> и умеет перезапускать голосовое соединение при сбое.
+                  Как работает связь <strong>без Radmin и без платного VPS</strong>: для поиска друзей используется зашифрованный канал сигналинга (по умолчанию <strong>ntfy.sh</strong>, всё шифруется ключом комнаты <strong>AES-256-GCM</strong>), а чат, файлы, голос и показ экрана идут <strong>напрямую между ПК через WebRTC</strong> (с российским и мировыми STUN-серверами). Если прямой NAT вдруг не пробьётся, сообщения всё равно доходят через зашифрованный канал.
                 </div>
 
                 <div className="diag-grid">
                   <div className="diag-stat">
-                    <div className="diag-stat-label">Локальный поиск (LAN)</div>
-                    <div className="diag-stat-value" style={{ color: diag?.lanDiscoveryActive ? "var(--green)" : "var(--text-muted)" }}>
-                      {diag ? (diag.lanDiscoveryActive ? "Активен" : "Выключен") : "..."}
+                    <div className="diag-stat-label">Транспорт</div>
+                    <div className="diag-stat-value" style={{ color: "var(--green)" }}>
+                      WebRTC P2P
                     </div>
                   </div>
                   <div className="diag-stat">
-                    <div className="diag-stat-label">Резервный Relay</div>
+                    <div className="diag-stat-label">Канал сигналинга (E2E)</div>
                     <div className="diag-stat-value" style={{ color: diag?.relayConnected ? "var(--green)" : "var(--yellow)" }}>
                       {diag ? (diag.relayConnected ? "Подключён" : "Нет связи") : "..."}
                     </div>
                   </div>
                   <div className="diag-stat">
-                    <div className="diag-stat-label">Поддержка IPv6</div>
-                    <div className="diag-stat-value" style={{ color: diag?.hasIpv6 ? "var(--green)" : "var(--text-subtle)" }}>
-                      {diag ? (diag.hasIpv6 ? "Есть (лучший пробой)" : "Не обнаружен") : "..."}
+                    <div className="diag-stat-label">Сервер сигналинга</div>
+                    <div className="diag-stat-value" style={{ color: "var(--text-subtle)", fontSize: 13 }}>
+                      {diag?.localRelayUrl || "https://ntfy.sh"}
                     </div>
                   </div>
                   <div className="diag-stat">
                     <div className="diag-stat-label">Друзья в сети</div>
                     <div className="diag-stat-value">
-                      {diag ? `${diag.connectedCount} / ${diag.totalKnownPeers}` : "..."}
+                      {`${peers.filter((p) => p.connected).length} / ${peers.length}`}
                     </div>
                   </div>
                 </div>
@@ -596,10 +599,10 @@ export function SettingsModal({
                   </button>
                 </div>
 
-                {diag && diag.peers.length > 0 && (
+                {peers.length > 0 && (
                   <div className="info-box" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     <strong style={{ marginBottom: 2 }}>Статус связи с друзьями</strong>
-                    {diag.peers.map((p) => {
+                    {peers.map((p) => {
                       const c = connectionLabel(p.connectionKind);
                       return (
                         <div key={p.peerId} style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12.5 }}>
@@ -657,10 +660,10 @@ export function SettingsModal({
                 />
 
                 <div className="field">
-                  <label>Свой Relay-сервер (необязательно, применяется после перезапуска)</label>
+                  <label>Свой сервер сигналинга ntfy (необязательно)</label>
                   <input
                     className="input"
-                    placeholder="https://relay.ваш-сервер.ru (оставьте пустым для встроенного)"
+                    placeholder="https://ntfy.sh (оставьте пустым для встроенного)"
                     value={draft.customRelayUrl}
                     onChange={(e) => setDraft({ ...draft, customRelayUrl: e.target.value })}
                   />

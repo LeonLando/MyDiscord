@@ -1,47 +1,79 @@
 mod models;
-mod network;
+mod signaling;
 mod storage;
 mod updater;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use models::{
-    AppSettings, AttachmentInfo, BootstrapState, ChatMessage, NetworkDiagnostics, ReactionInfo,
-    RoomConfig, UpdateCheckResult, UserProfile, APP_VERSION,
+    AppSettings, AttachmentInfo, BlockedPeer, BootstrapState, ChatMessage, LocalUpdateArtifact,
+    NetworkDiagnostics, PeerEndpointInfo, PeerStatus, ReactionInfo, RoomConfig, UpdateCheckResult,
+    UpdateOffer, UserProfile, APP_VERSION,
 };
-use network::{decode_invite, encode_invite, P2PNode};
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use signaling::{decode_invite, encode_invite, SignalingClient, DEFAULT_SIGNALING_URL};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::RwLock;
+
+struct IncomingTransfer {
+    tmp_path: PathBuf,
+    dest_path: PathBuf,
+    file_name: String,
+    expected_sha256: String,
+    is_update: bool,
+    version: String,
+    notes: String,
+    file_size: u64,
+}
 
 struct AppState {
     storage: Arc<storage::Storage>,
-    node: RwLock<Option<Arc<P2PNode>>>,
+    local_peer_id: String,
+    signaling: RwLock<Option<Arc<SignalingClient>>>,
+    recent_logs: Arc<RwLock<Vec<String>>>,
+    incoming_transfers: RwLock<HashMap<String, IncomingTransfer>>,
 }
 
-async fn ensure_node(state: &AppState, app: &AppHandle) -> Result<Arc<P2PNode>, String> {
-    if let Some(existing) = state.node.read().await.clone() {
-        return Ok(existing);
+fn resolve_local_peer_id(storage: &storage::Storage) -> String {
+    if let Ok(Some(profile)) = storage.get_profile() {
+        if !profile.id.is_empty() {
+            return profile.id;
+        }
     }
-    let settings = state.storage.get_settings().unwrap_or_default();
-    let node = P2PNode::start(state.storage.clone(), app.clone(), &settings)
-        .await
-        .map_err(|e| e.to_string())?;
-    *state.node.write().await = Some(node.clone());
-    Ok(node)
+    if let Ok(key) = storage.load_or_create_secret_key() {
+        return hex::encode(key);
+    }
+    uuid::Uuid::new_v4().to_string().replace('-', "")
 }
 
-async fn restart_node(state: &AppState, app: &AppHandle) -> Result<Arc<P2PNode>, String> {
-    if let Some(old) = state.node.write().await.take() {
-        old.shutdown().await;
+async fn start_or_restart_signaling(
+    state: &AppState,
+    app: &AppHandle,
+) -> Option<Arc<SignalingClient>> {
+    if let Some(old) = state.signaling.write().await.take() {
+        old.stop();
     }
+    let room = state.storage.get_room().ok().flatten()?;
     let settings = state.storage.get_settings().unwrap_or_default();
-    let node = P2PNode::start(state.storage.clone(), app.clone(), &settings)
-        .await
-        .map_err(|e| e.to_string())?;
-    *state.node.write().await = Some(node.clone());
-    Ok(node)
+    let custom_url = if !settings.custom_relay_url.trim().is_empty() {
+        settings.custom_relay_url.trim().to_string()
+    } else {
+        room.custom_relay_url.clone().unwrap_or_default()
+    };
+    let client = SignalingClient::start(
+        state.local_peer_id.clone(),
+        room,
+        &custom_url,
+        state.storage.clone(),
+        app.clone(),
+        state.recent_logs.clone(),
+    );
+    *state.signaling.write().await = Some(client.clone());
+    Some(client)
 }
 
 #[tauri::command]
@@ -54,8 +86,9 @@ async fn get_bootstrap_state(
     let settings = state.storage.get_settings().map_err(|e| e.to_string())?;
     let local_update = updater::load_local_update_artifact(&state.storage);
 
-    let node = ensure_node(&state, &app).await?;
-    let local_peer_id = node.local_peer_id.clone();
+    if room.is_some() && state.signaling.read().await.is_none() {
+        start_or_restart_signaling(&state, &app).await;
+    }
 
     let messages = if let Some(r) = &room {
         state
@@ -66,16 +99,36 @@ async fn get_bootstrap_state(
         vec![]
     };
 
-    let invite_code = match (&room, &profile) {
-        (Some(r), Some(p)) => {
-            let known = state.storage.list_known_peers().unwrap_or_default();
-            encode_invite(r, Some(node.self_endpoint_info(p)), &known).ok()
-        }
-        _ => None,
-    };
+    let invite_code = room.as_ref().and_then(|r| encode_invite(r).ok());
 
-    let (peers, coord) = node.build_peers_snapshot().await;
-    let pending_requests = node.list_pending_requests().await;
+    let peers: Vec<PeerStatus> = state
+        .storage
+        .list_known_peers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|kp| kp.peer_id != state.local_peer_id && !state.storage.is_peer_blocked(&kp.peer_id))
+        .map(|kp| PeerStatus {
+            peer_id: kp.peer_id,
+            name: kp.name,
+            color: kp.color,
+            connected: false,
+            connection_kind: "offline".to_string(),
+            rtt_ms: None,
+            is_coordinator: false,
+            in_voice: false,
+            muted: false,
+            deafened: false,
+            screen_sharing: false,
+            app_version: String::new(),
+            has_update_version: None,
+            joined_at: 0,
+            last_seen_at: kp.last_seen_at,
+            relay_url: kp.relay_url,
+            direct_addrs: kp.direct_addrs,
+            last_error: None,
+        })
+        .collect();
+
     let blocked_peers = state.storage.list_blocked_peers().unwrap_or_default();
 
     Ok(BootstrapState {
@@ -84,12 +137,12 @@ async fn get_bootstrap_state(
         room,
         settings,
         invite_code,
-        local_peer_id,
+        local_peer_id: state.local_peer_id.clone(),
         local_update_artifact: local_update,
         messages,
         peers,
-        coordinator_peer_id: coord,
-        pending_requests,
+        coordinator_peer_id: Some(state.local_peer_id.clone()),
+        pending_requests: vec![],
         blocked_peers,
     })
 }
@@ -97,7 +150,6 @@ async fn get_bootstrap_state(
 #[tauri::command]
 async fn save_profile(
     state: State<'_, Arc<AppState>>,
-    app: AppHandle,
     name: String,
     color: String,
 ) -> Result<UserProfile, String> {
@@ -105,10 +157,9 @@ async fn save_profile(
     if clean.is_empty() {
         return Err("Введите имя".to_string());
     }
-    let node = ensure_node(&state, &app).await?;
     let existing = state.storage.get_profile().unwrap_or(None);
     let profile = UserProfile {
-        id: node.local_peer_id.clone(),
+        id: state.local_peer_id.clone(),
         name: clean.chars().take(32).collect(),
         color: if color.is_empty() {
             "#5865F2".to_string()
@@ -123,7 +174,6 @@ async fn save_profile(
         .storage
         .save_profile(&profile)
         .map_err(|e| e.to_string())?;
-    node.emit_peers_snapshot().await;
     Ok(profile)
 }
 
@@ -137,13 +187,12 @@ async fn create_room(
     if clean.is_empty() {
         return Err("Введите название комнаты".to_string());
     }
-    let profile = state
+    let _profile = state
         .storage
         .get_profile()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Сначала создайте профиль".to_string())?;
     let settings = state.storage.get_settings().unwrap_or_default();
-    let node = ensure_node(&state, &app).await?;
 
     let mut secret_bytes = [0u8; 24];
     rand::fill(&mut secret_bytes);
@@ -156,24 +205,15 @@ async fn create_room(
         room_id: uuid::Uuid::new_v4().to_string(),
         room_name: clean.chars().take(40).collect(),
         secret: hex::encode(secret_bytes),
-        bootstrap_peers: vec![node.self_endpoint_info(&profile)],
+        bootstrap_peers: vec![],
         custom_relay_url: custom_relay,
         created_at: chrono::Utc::now().timestamp_millis(),
     };
     let _ = state.storage.clear_known_peers();
     state.storage.save_room(&room).map_err(|e| e.to_string())?;
-    // Restart endpoint so it binds the new private room-derived ALPN
-    let node = restart_node(&state, &app).await?;
-    let mut updated_room = room;
-    updated_room.bootstrap_peers = vec![node.self_endpoint_info(&profile)];
-    state
-        .storage
-        .save_room(&updated_room)
-        .map_err(|e| e.to_string())?;
-    let invite = encode_invite(&updated_room, Some(node.self_endpoint_info(&profile)), &[])
-        .map_err(|e| e.to_string())?;
-    node.emit_peers_snapshot().await;
-    Ok(serde_json::json!({ "room": updated_room, "inviteCode": invite }))
+    start_or_restart_signaling(&state, &app).await;
+    let invite = encode_invite(&room).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "room": room, "inviteCode": invite }))
 }
 
 #[tauri::command]
@@ -182,44 +222,35 @@ async fn join_room_by_invite(
     app: AppHandle,
     invite_code: String,
 ) -> Result<serde_json::Value, String> {
-    let profile = state
+    let _profile = state
         .storage
         .get_profile()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Сначала создайте профиль".to_string())?;
     let room = decode_invite(&invite_code).map_err(|e| e.to_string())?;
 
-    // If invite specifies a custom relay and user hasn't set one, adopt it automatically
-    if let Some(ref relay) = room.custom_relay_url {
+    // If invite specifies a custom ntfy signaling server, adopt it only if it looks like an https:// URL
+    // (ignore old iroh relay URLs from legacy MYDC1: codes).
+    if let Some(ref url) = room.custom_relay_url {
         let mut settings = state.storage.get_settings().unwrap_or_default();
-        if settings.custom_relay_url.trim().is_empty() && !relay.trim().is_empty() {
-            settings.custom_relay_url = relay.clone();
+        if settings.custom_relay_url.trim().is_empty()
+            && url.starts_with("https://")
+            && !url.contains("iroh.link")
+        {
+            settings.custom_relay_url = url.clone();
             let _ = state.storage.save_settings(&settings);
         }
     }
 
     state.storage.save_room(&room).map_err(|e| e.to_string())?;
     for p in &room.bootstrap_peers {
-        let _ = state.storage.upsert_known_peer(p);
+        if p.peer_id != state.local_peer_id {
+            let _ = state.storage.upsert_known_peer(p);
+        }
     }
 
-    // Restart endpoint with this room's private derived ALPN
-    let node = restart_node(&state, &app).await?;
-    for bp in room.bootstrap_peers.clone() {
-        let n = node.clone();
-        tokio::spawn(async move {
-            let _ = n.connect_to_peer(bp).await;
-        });
-    }
-
-    let invite = encode_invite(
-        &room,
-        Some(node.self_endpoint_info(&profile)),
-        &room.bootstrap_peers,
-    )
-    .map_err(|e| e.to_string())?;
-    node.emit_peers_snapshot().await;
-
+    start_or_restart_signaling(&state, &app).await;
+    let invite = encode_invite(&room).map_err(|e| e.to_string())?;
     let messages = state
         .storage
         .list_messages(&room.room_id, 300)
@@ -233,30 +264,101 @@ async fn join_room_by_invite(
 }
 
 #[tauri::command]
-async fn get_invite_code(
-    state: State<'_, Arc<AppState>>,
-    app: AppHandle,
-) -> Result<String, String> {
+async fn get_invite_code(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     let room = state
         .storage
         .get_room()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Комната не создана".to_string())?;
-    let profile = state
-        .storage
-        .get_profile()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Профиль не создан".to_string())?;
-    let node = ensure_node(&state, &app).await?;
-    let known = state.storage.list_known_peers().unwrap_or_default();
-    encode_invite(&room, Some(node.self_endpoint_info(&profile)), &known)
+    encode_invite(&room).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_signal(
+    state: State<'_, Arc<AppState>>,
+    to_peer_id: Option<String>,
+    kind: String,
+    payload: serde_json::Value,
+) -> Result<(), String> {
+    let client = state
+        .signaling
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Сигналинг не запущен".to_string())?;
+    client
+        .publish(to_peer_id, kind, payload)
+        .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn upsert_known_peer(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    name: String,
+    color: String,
+) -> Result<(), String> {
+    if peer_id == state.local_peer_id || state.storage.is_peer_blocked(&peer_id) {
+        return Ok(());
+    }
+    let info = PeerEndpointInfo {
+        peer_id,
+        name,
+        color,
+        relay_url: None,
+        direct_addrs: vec![],
+        last_seen_at: chrono::Utc::now().timestamp_millis(),
+    };
+    state
+        .storage
+        .upsert_known_peer(&info)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn is_peer_trusted(state: State<'_, Arc<AppState>>, peer_id: String) -> Result<bool, String> {
+    Ok(state.storage.has_known_peer(&peer_id))
+}
+
+#[tauri::command]
+async fn is_peer_blocked(state: State<'_, Arc<AppState>>, peer_id: String) -> Result<bool, String> {
+    Ok(state.storage.is_peer_blocked(&peer_id))
+}
+
+#[tauri::command]
+async fn log_network_event(state: State<'_, Arc<AppState>>, message: String) -> Result<(), String> {
+    let ts = chrono::Local::now().format("%H:%M:%S");
+    let line = format!("[{ts}] {message}");
+    {
+        let mut logs = state.recent_logs.write().await;
+        if logs.len() >= 80 {
+            logs.remove(0);
+        }
+        logs.push(line.clone());
+    }
+    if let Some(parent) = state.storage.files_dir.parent() {
+        let log_path = parent.join("network.log");
+        let too_big = std::fs::metadata(&log_path)
+            .map(|m| m.len() > 120_000)
+            .unwrap_or(false);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!too_big)
+            .truncate(too_big)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
 async fn send_message(
     state: State<'_, Arc<AppState>>,
-    app: AppHandle,
     content: String,
     reply_to_id: Option<String>,
     file_paths: Vec<String>,
@@ -271,7 +373,6 @@ async fn send_message(
         .get_profile()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Профиль не создан".to_string())?;
-    let node = ensure_node(&state, &app).await?;
 
     let trimmed = content.trim().to_string();
     if trimmed.is_empty() && file_paths.is_empty() {
@@ -309,7 +410,7 @@ async fn send_message(
             file_size,
             mime_type: mime,
             sha256,
-            source_peer_id: node.local_peer_id.clone(),
+            source_peer_id: state.local_peer_id.clone(),
             local_path: Some(dest.to_string_lossy().to_string()),
             is_image,
             download_progress: None,
@@ -319,7 +420,7 @@ async fn send_message(
     let msg = ChatMessage {
         id: msg_id,
         room_id: room.room_id,
-        author_id: node.local_peer_id.clone(),
+        author_id: state.local_peer_id.clone(),
         author_name: profile.name,
         author_color: profile.color,
         content: trimmed,
@@ -334,21 +435,85 @@ async fn send_message(
         .insert_message(&msg)
         .map_err(|e| e.to_string())?;
 
-    // Broadcast to connected friends without local filesystem paths
-    let mut wire_msg = msg.clone();
-    for att in &mut wire_msg.attachments {
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn persist_incoming_message(
+    state: State<'_, Arc<AppState>>,
+    message: ChatMessage,
+) -> Result<bool, String> {
+    let room = match state.storage.get_room().map_err(|e| e.to_string())? {
+        Some(r) => r,
+        None => return Ok(false),
+    };
+    if message.room_id != room.room_id || state.storage.is_peer_blocked(&message.author_id) {
+        return Ok(false);
+    }
+    let mut clean = message;
+    for att in &mut clean.attachments {
         att.local_path = None;
     }
-    node.broadcast(models::WireMessage::ChatMessage { message: wire_msg })
-        .await;
+    state
+        .storage
+        .insert_message(&clean)
+        .map_err(|e| e.to_string())
+}
 
-    Ok(msg)
+#[tauri::command]
+async fn persist_incoming_reaction(
+    state: State<'_, Arc<AppState>>,
+    reaction: ReactionInfo,
+) -> Result<bool, String> {
+    if state.storage.is_peer_blocked(&reaction.author_id) {
+        return Ok(false);
+    }
+    state
+        .storage
+        .upsert_reaction(&reaction)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_sync_manifest(state: State<'_, Arc<AppState>>) -> Result<Vec<String>, String> {
+    let room = match state.storage.get_room().map_err(|e| e.to_string())? {
+        Some(r) => r,
+        None => return Ok(vec![]),
+    };
+    state
+        .storage
+        .list_message_ids(&room.room_id, 500)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_sync_bundle(
+    state: State<'_, Arc<AppState>>,
+    known_ids: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    let room = match state.storage.get_room().map_err(|e| e.to_string())? {
+        Some(r) => r,
+        None => return Ok(serde_json::json!({ "messages": [], "reactions": [] })),
+    };
+    let mut messages = state
+        .storage
+        .list_missing_messages(&room.room_id, &known_ids)
+        .unwrap_or_default();
+    for m in &mut messages {
+        for att in &mut m.attachments {
+            att.local_path = None;
+        }
+    }
+    let reactions = state
+        .storage
+        .list_all_reactions(&room.room_id)
+        .unwrap_or_default();
+    Ok(serde_json::json!({ "messages": messages, "reactions": reactions }))
 }
 
 #[tauri::command]
 async fn send_clipboard_image(
     state: State<'_, Arc<AppState>>,
-    app: AppHandle,
     base64_data: String,
     mime_type: String,
     content: String,
@@ -372,7 +537,6 @@ async fn send_clipboard_image(
     std::fs::write(&tmp_path, bytes).map_err(|e| e.to_string())?;
     send_message(
         state,
-        app,
         content,
         None,
         vec![tmp_path.to_string_lossy().to_string()],
@@ -383,7 +547,6 @@ async fn send_clipboard_image(
 #[tauri::command]
 async fn toggle_reaction(
     state: State<'_, Arc<AppState>>,
-    app: AppHandle,
     message_id: String,
     emoji: String,
     remove: bool,
@@ -393,11 +556,10 @@ async fn toggle_reaction(
         .get_profile()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Профиль не создан".to_string())?;
-    let node = ensure_node(&state, &app).await?;
     let reaction = ReactionInfo {
         message_id,
         emoji,
-        author_id: node.local_peer_id.clone(),
+        author_id: state.local_peer_id.clone(),
         author_name: profile.name,
         updated_at: chrono::Utc::now().timestamp_millis(),
         removed: remove,
@@ -406,10 +568,6 @@ async fn toggle_reaction(
         .storage
         .upsert_reaction(&reaction)
         .map_err(|e| e.to_string())?;
-    node.broadcast(models::WireMessage::Reaction {
-        reaction: reaction.clone(),
-    })
-    .await;
     Ok(reaction)
 }
 
@@ -429,20 +587,6 @@ async fn search_messages(
         .storage
         .search_messages(&room.room_id, &query, 50)
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn download_attachment(
-    state: State<'_, Arc<AppState>>,
-    app: AppHandle,
-    attachment_id: String,
-) -> Result<String, String> {
-    let node = ensure_node(&state, &app).await?;
-    let path = node
-        .download_file_from_peers(&attachment_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -473,112 +617,316 @@ async fn read_image_data_url(
     )))
 }
 
+// ---- Chunked P2P file & update transfer helpers over WebRTC DataChannel ----
 #[tauri::command]
-async fn send_rtc_signal(
+async fn get_file_source_meta(
     state: State<'_, Arc<AppState>>,
-    app: AppHandle,
-    to_peer_id: String,
-    payload: serde_json::Value,
-) -> Result<(), String> {
-    let node = ensure_node(&state, &app).await?;
-    node.send_rtc_signal(&to_peer_id, payload)
-        .await
-        .map_err(|e| e.to_string())
+    kind: String, // "attachment" | "update"
+    id: String,
+) -> Result<Option<serde_json::Value>, String> {
+    if kind == "attachment" {
+        let att = state.storage.get_attachment(&id).map_err(|e| e.to_string())?;
+        if let Some(a) = att {
+            if let Some(lp) = a.local_path {
+                if Path::new(&lp).exists() {
+                    let size = std::fs::metadata(&lp).map(|m| m.len()).unwrap_or(a.file_size);
+                    return Ok(Some(serde_json::json!({
+                        "fileName": a.file_name,
+                        "fileSize": size,
+                        "sha256": a.sha256,
+                    })));
+                }
+            }
+        }
+        Ok(None)
+    } else {
+        if let Some(art) = updater::load_local_update_artifact(&state.storage) {
+            if art.version == id && Path::new(&art.local_path).exists() {
+                return Ok(Some(serde_json::json!({
+                    "fileName": art.file_name,
+                    "fileSize": art.file_size,
+                    "sha256": art.sha256,
+                })));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[tauri::command]
-async fn set_voice_state(
+async fn read_source_chunk(
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+    id: String,
+    offset: u64,
+    length: usize,
+) -> Result<serde_json::Value, String> {
+    let path_str = if kind == "attachment" {
+        state
+            .storage
+            .get_attachment(&id)
+            .map_err(|e| e.to_string())?
+            .and_then(|a| a.local_path)
+            .ok_or_else(|| "Файл не найден локально".to_string())?
+    } else {
+        let art = updater::load_local_update_artifact(&state.storage)
+            .ok_or_else(|| "Установщик не найден".to_string())?;
+        if art.version != id {
+            return Err("Версия установщика не совпала".to_string());
+        }
+        art.local_path
+    };
+
+    let len = length.min(64 * 1024);
+    let mut file = tokio::fs::File::open(&path_str)
+        .await
+        .map_err(|e| e.to_string())?;
+    file.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; len];
+    let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
+    buf.truncate(n);
+    Ok(serde_json::json!({
+        "dataBase64": STANDARD.encode(&buf),
+        "bytesRead": n,
+        "eof": n == 0,
+    }))
+}
+
+#[tauri::command]
+async fn begin_incoming_file(
+    state: State<'_, Arc<AppState>>,
+    transfer_id: String,
+    file_name: String,
+    file_size: u64,
+    sha256: String,
+    is_update: bool,
+    version: String,
+    notes: String,
+) -> Result<(), String> {
+    let safe_name = Path::new(&file_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let (tmp_path, dest_path) = if is_update {
+        (
+            state.storage.updates_dir.join(format!("{safe_name}.part")),
+            state.storage.updates_dir.join(safe_name),
+        )
+    } else {
+        (
+            state.storage.files_dir.join(format!("{transfer_id}.part")),
+            state
+                .storage
+                .files_dir
+                .join(format!("{}_{}", &transfer_id[..8.min(transfer_id.len())], safe_name)),
+        )
+    };
+    let f = tokio::fs::File::create(&tmp_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    drop(f);
+    state.incoming_transfers.write().await.insert(
+        transfer_id,
+        IncomingTransfer {
+            tmp_path,
+            dest_path,
+            file_name: safe_name.to_string(),
+            expected_sha256: sha256,
+            is_update,
+            version,
+            notes,
+            file_size,
+        },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn append_incoming_file_chunk(
+    state: State<'_, Arc<AppState>>,
+    transfer_id: String,
+    data_base64: String,
+) -> Result<(), String> {
+    let tmp_path = {
+        let map = state.incoming_transfers.read().await;
+        map.get(&transfer_id)
+            .map(|t| t.tmp_path.clone())
+            .ok_or_else(|| "Передача не найдена".to_string())?
+    };
+    let bytes = STANDARD
+        .decode(data_base64.trim())
+        .map_err(|e| e.to_string())?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&tmp_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn finish_incoming_file(
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
-    in_voice: bool,
-    muted: bool,
-    deafened: bool,
-    screen_sharing: bool,
-) -> Result<(), String> {
-    let node = ensure_node(&state, &app).await?;
-    node.update_local_voice_state(in_voice, muted, deafened, screen_sharing)
-        .await;
-    Ok(())
+    transfer_id: String,
+    attachment_id: Option<String>,
+) -> Result<String, String> {
+    let tr = state
+        .incoming_transfers
+        .write()
+        .await
+        .remove(&transfer_id)
+        .ok_or_else(|| "Передача не найдена".to_string())?;
+
+    let mut file = std::fs::File::open(&tr.tmp_path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|e| e.to_string())?;
+    drop(file);
+    let actual_sha = hex::encode(hasher.finalize());
+
+    if !tr.expected_sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&tr.expected_sha256) {
+        let _ = std::fs::remove_file(&tr.tmp_path);
+        return Err("Контрольная сумма файла не совпала".to_string());
+    }
+
+    std::fs::rename(&tr.tmp_path, &tr.dest_path).map_err(|e| e.to_string())?;
+
+    if tr.is_update {
+        let _ = updater::save_downloaded_update_metadata(
+            &state.storage,
+            &tr.dest_path,
+            &tr.version,
+            &actual_sha,
+            &tr.notes,
+        );
+        let _ = (tr.file_name, tr.file_size);
+        updater::launch_installer_and_exit(&tr.dest_path).map_err(|e| e.to_string())?;
+        if let Some(sig) = state.signaling.read().await.clone() {
+            sig.stop();
+        }
+        app.exit(0);
+    } else if let Some(att_id) = attachment_id {
+        state
+            .storage
+            .set_attachment_local_path(&att_id, &tr.dest_path)
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(tr.dest_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn get_local_update_offer(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<UpdateOffer>, String> {
+    let settings = state.storage.get_settings().unwrap_or_default();
+    if !settings.share_updates_p2p {
+        return Ok(None);
+    }
+    Ok(updater::load_local_update_artifact(&state.storage)
+        .map(|a| updater::artifact_to_offer(&a)))
 }
 
 #[tauri::command]
 async fn save_settings(
     state: State<'_, Arc<AppState>>,
+    app: AppHandle,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    let prev_url = state
+        .storage
+        .get_settings()
+        .map(|s| s.custom_relay_url)
+        .unwrap_or_default();
     state
         .storage
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
+    if prev_url.trim() != settings.custom_relay_url.trim() {
+        start_or_restart_signaling(&state, &app).await;
+    }
     Ok(settings)
 }
 
 #[tauri::command]
 async fn get_network_diagnostics(
     state: State<'_, Arc<AppState>>,
-    app: AppHandle,
 ) -> Result<NetworkDiagnostics, String> {
-    let node = ensure_node(&state, &app).await?;
-    Ok(node.get_diagnostics().await)
-}
-
-#[tauri::command]
-async fn reconnect_all_peers(
-    state: State<'_, Arc<AppState>>,
-    app: AppHandle,
-) -> Result<(), String> {
-    let node = ensure_node(&state, &app).await?;
-    let mut list = state.storage.list_known_peers().unwrap_or_default();
-    if let Some(room) = state.storage.get_room().unwrap_or(None) {
-        for bp in room.bootstrap_peers {
-            if !list.iter().any(|c| c.peer_id == bp.peer_id) {
-                list.push(bp);
-            }
-        }
-    }
-    for p in list {
-        if p.peer_id == node.local_peer_id {
-            continue;
-        }
-        let n = node.clone();
-        tokio::spawn(async move {
-            let _ = n.connect_to_peer(p).await;
-        });
-    }
-    Ok(())
+    let sig = state.signaling.read().await.clone();
+    let (relay_connected, relay_url) = match sig {
+        Some(s) => (s.is_connected(), Some(s.base_url.clone())),
+        None => (false, Some(DEFAULT_SIGNALING_URL.to_string())),
+    };
+    let recent_logs = state.recent_logs.read().await.clone();
+    Ok(NetworkDiagnostics {
+        local_peer_id: state.local_peer_id.clone(),
+        local_relay_url: relay_url,
+        local_addrs: vec![],
+        has_ipv6: false,
+        lan_discovery_active: true,
+        relay_connected,
+        coordinator_peer_id: Some(state.local_peer_id.clone()),
+        connected_count: 0,
+        total_known_peers: state.storage.list_known_peers().map(|l| l.len()).unwrap_or(0),
+        peers: vec![],
+        recent_logs,
+    })
 }
 
 #[tauri::command]
 async fn check_for_updates(
     state: State<'_, Arc<AppState>>,
-    app: AppHandle,
+    peer_offers: Option<Vec<serde_json::Value>>,
 ) -> Result<UpdateCheckResult, String> {
     let settings = state.storage.get_settings().unwrap_or_default();
-    let node = ensure_node(&state, &app).await?;
-
     let mut fallback_reason: Option<String> = None;
     let mut p2p_checked = 0usize;
 
-    // 1. P2P FIRST (if enabled)
+    // 1. P2P FIRST (from connected WebRTC friends advertising a newer installer)
     if settings.update_priority != "github_only" {
-        let (checked, best) = node.find_best_p2p_update().await;
-        p2p_checked = checked;
-        if let Some((peer_id, peer_name, offer)) = best {
-            return Ok(UpdateCheckResult {
-                update_available: true,
-                current_version: APP_VERSION.to_string(),
-                latest_version: Some(offer.version),
-                source: Some("p2p".to_string()),
-                source_peer_id: Some(peer_id),
-                source_peer_name: Some(peer_name),
-                download_url: None,
-                file_name: Some(offer.file_name),
-                file_size: Some(offer.file_size),
-                sha256: Some(offer.sha256),
-                release_notes: Some(offer.notes),
-                p2p_checked_peers: checked,
-                fallback_reason: None,
-            });
+        if let Some(offers) = peer_offers {
+            p2p_checked = offers.len();
+            let mut best: Option<(String, String, UpdateOffer)> = None;
+            for item in offers {
+                let peer_id = item.get("peerId").and_then(|v| v.as_str()).unwrap_or("");
+                let peer_name = item.get("peerName").and_then(|v| v.as_str()).unwrap_or("Друг");
+                let offer_val = match item.get("offer") {
+                    Some(v) => v.clone(),
+                    None => continue,
+                };
+                if let Ok(offer) = serde_json::from_value::<UpdateOffer>(offer_val) {
+                    if updater::is_newer_version(&offer.version, APP_VERSION) {
+                        let better = match &best {
+                            None => true,
+                            Some((_, _, b)) => updater::is_newer_version(&offer.version, &b.version),
+                        };
+                        if better {
+                            best = Some((peer_id.to_string(), peer_name.to_string(), offer));
+                        }
+                    }
+                }
+            }
+            if let Some((peer_id, peer_name, offer)) = best {
+                return Ok(UpdateCheckResult {
+                    update_available: true,
+                    current_version: APP_VERSION.to_string(),
+                    latest_version: Some(offer.version),
+                    source: Some("p2p".to_string()),
+                    source_peer_id: Some(peer_id),
+                    source_peer_name: Some(peer_name),
+                    download_url: None,
+                    file_name: Some(offer.file_name),
+                    file_size: Some(offer.file_size),
+                    sha256: Some(offer.sha256),
+                    release_notes: Some(offer.notes),
+                    p2p_checked_peers: p2p_checked,
+                    fallback_reason: None,
+                });
+            }
         }
         if settings.update_priority == "p2p_only" {
             return Ok(UpdateCheckResult {
@@ -593,15 +941,11 @@ async fn check_for_updates(
                 file_size: None,
                 sha256: None,
                 release_notes: None,
-                p2p_checked_peers: checked,
-                fallback_reason: Some(if checked == 0 {
-                    "Сейчас нет друзей в сети для проверки P2P-обновлений".to_string()
-                } else {
-                    "У друзей в сети нет более новой версии".to_string()
-                }),
+                p2p_checked_peers: p2p_checked,
+                fallback_reason: Some("У друзей в сети нет более новой версии".to_string()),
             });
         }
-        fallback_reason = Some(if checked == 0 {
+        fallback_reason = Some(if p2p_checked == 0 {
             "Нет друзей в сети — проверяем GitHub".to_string()
         } else {
             "У друзей нет новой версии — проверяем GitHub".to_string()
@@ -623,11 +967,12 @@ async fn check_for_updates(
 }
 
 #[tauri::command]
-async fn download_and_install_update(
+async fn download_and_install_github_update(
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
     info: UpdateCheckResult,
 ) -> Result<(), String> {
+    let settings = state.storage.get_settings().unwrap_or_default();
     let version = info
         .latest_version
         .clone()
@@ -637,103 +982,46 @@ async fn download_and_install_update(
         .clone()
         .unwrap_or_else(|| format!("MyDiscord_{version}_x64-setup.exe"));
     let notes = info.release_notes.clone().unwrap_or_default();
-    let expected_sha = info.sha256.clone().unwrap_or_default();
 
-    let node = ensure_node(&state, &app).await?;
-    let mut downloaded_path = None;
-    let mut last_error: Option<String> = None;
+    let (url, expected_sha) = if let Some(u) = info.download_url.clone() {
+        (u, info.sha256.clone())
+    } else {
+        let gh = updater::check_github_release(&settings.github_repo)
+            .await
+            .map_err(|e| e.to_string())?;
+        let u = gh
+            .download_url
+            .ok_or_else(|| format!("На GitHub пока нет релиза v{version}"))?;
+        (u, gh.sha256)
+    };
 
-    // Try P2P first if available
-    if info.source.as_deref() == Some("p2p") {
-        if let Some(peer_id) = &info.source_peer_id {
-            match node
-                .download_update_from_peer(peer_id, &version, &expected_sha, &file_name, &notes)
-                .await
-            {
-                Ok(p) => downloaded_path = Some(p),
-                Err(p2p_err) => {
-                    last_error = Some(format!("P2P: {p2p_err}"));
-                    // Fallback to GitHub automatically if P2P transfer broke
-                    let settings = state.storage.get_settings().unwrap_or_default();
-                    if settings.update_priority != "p2p_only" {
-                        let _ = app.emit(
-                            "update-fallback",
-                            serde_json::json!({ "reason": p2p_err.to_string() }),
-                        );
-                        match updater::check_github_release(&settings.github_repo).await {
-                            Ok(gh) => {
-                                if let Some(url) = gh.download_url {
-                                    let app_c = app.clone();
-                                    let p = updater::download_github_update(
-                                        state.storage.clone(),
-                                        &url,
-                                        gh.file_name.as_deref().unwrap_or(&file_name),
-                                        gh.sha256.as_deref(),
-                                        &version,
-                                        &notes,
-                                        move |received, total| {
-                                            let _ = app_c.emit(
-                                                "update-download-progress",
-                                                serde_json::json!({
-                                                    "id": "github",
-                                                    "received": received,
-                                                    "total": total,
-                                                    "percent": if total > 0 { (received as f64 / total as f64) * 100.0 } else { 0.0 }
-                                                }),
-                                            );
-                                        },
-                                    )
-                                    .await
-                                    .map_err(|e| format!("P2P: {p2p_err} | GitHub: {e}"))?;
-                                    downloaded_path = Some(p);
-                                } else {
-                                    last_error = Some(format!("P2P: {p2p_err} | На GitHub ещё нет релиза v{version}"));
-                                }
-                            }
-                            Err(gh_err) => {
-                                last_error = Some(format!("P2P: {p2p_err} | GitHub: {gh_err}"));
-                            }
-                        }
-                    } else {
-                        return Err(p2p_err.to_string());
-                    }
-                }
-            }
-        }
-    } else if let Some(url) = &info.download_url {
-        let app_c = app.clone();
-        let p = updater::download_github_update(
-            state.storage.clone(),
-            url,
-            &file_name,
-            if expected_sha.is_empty() {
-                None
-            } else {
-                Some(&expected_sha)
-            },
-            &version,
-            &notes,
-            move |received, total| {
-                let _ = app_c.emit(
-                    "update-download-progress",
-                    serde_json::json!({
-                        "id": "github",
-                        "received": received,
-                        "total": total,
-                        "percent": if total > 0 { (received as f64 / total as f64) * 100.0 } else { 0.0 }
-                    }),
-                );
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        downloaded_path = Some(p);
-    }
+    let app_c = app.clone();
+    let installer_path = updater::download_github_update(
+        state.storage.clone(),
+        &url,
+        &file_name,
+        expected_sha.as_deref(),
+        &version,
+        &notes,
+        move |received, total| {
+            let _ = app_c.emit(
+                "update-download-progress",
+                serde_json::json!({
+                    "id": "github",
+                    "received": received,
+                    "total": total,
+                    "percent": if total > 0 { (received as f64 / total as f64) * 100.0 } else { 0.0 }
+                }),
+            );
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
-    let installer_path = downloaded_path
-        .ok_or_else(|| last_error.unwrap_or_else(|| "Не удалось скачать обновление".to_string()))?;
     updater::launch_installer_and_exit(&installer_path).map_err(|e| e.to_string())?;
-    node.shutdown().await;
+    if let Some(sig) = state.signaling.read().await.clone() {
+        sig.stop();
+    }
     app.exit(0);
     Ok(())
 }
@@ -745,28 +1033,11 @@ async fn register_local_update_installer(
     file_path: String,
     version: String,
     notes: String,
-) -> Result<models::LocalUpdateArtifact, String> {
+) -> Result<LocalUpdateArtifact, String> {
     let art = updater::register_local_installer(&state.storage, Path::new(&file_path), version, notes)
         .map_err(|e| e.to_string())?;
-    if let Some(node) = state.node.read().await.clone() {
-        node.broadcast(models::WireMessage::UpdateOfferBroadcast {
-            offer: updater::artifact_to_offer(&art),
-        })
-        .await;
-    }
     let _ = app.emit("local-update-changed", &art);
     Ok(art)
-}
-
-#[tauri::command]
-async fn resolve_pending_peer(
-    state: State<'_, Arc<AppState>>,
-    app: AppHandle,
-    peer_id: String,
-    action: String,
-) -> Result<bool, String> {
-    let node = ensure_node(&state, &app).await?;
-    Ok(node.resolve_pending_request(&peer_id, &action).await)
 }
 
 #[tauri::command]
@@ -775,9 +1046,11 @@ async fn block_peer(
     app: AppHandle,
     peer_id: String,
     name: String,
-) -> Result<Vec<models::BlockedPeer>, String> {
-    let node = ensure_node(&state, &app).await?;
-    node.block_and_disconnect_peer(&peer_id, &name).await;
+) -> Result<Vec<BlockedPeer>, String> {
+    state
+        .storage
+        .block_peer(&peer_id, &name)
+        .map_err(|e| e.to_string())?;
     let list = state.storage.list_blocked_peers().unwrap_or_default();
     let _ = app.emit("blocked-peers-updated", &list);
     Ok(list)
@@ -788,7 +1061,7 @@ async fn unblock_peer(
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
     peer_id: String,
-) -> Result<Vec<models::BlockedPeer>, String> {
+) -> Result<Vec<BlockedPeer>, String> {
     state
         .storage
         .unblock_peer(&peer_id)
@@ -801,7 +1074,7 @@ async fn unblock_peer(
 #[tauri::command]
 async fn list_blocked_peers(
     state: State<'_, Arc<AppState>>,
-) -> Result<Vec<models::BlockedPeer>, String> {
+) -> Result<Vec<BlockedPeer>, String> {
     state
         .storage
         .list_blocked_peers()
@@ -818,23 +1091,13 @@ async fn rotate_room_secret(
         .get_room()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Комната не создана".to_string())?;
-    let profile = state
-        .storage
-        .get_profile()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Профиль не создан".to_string())?;
 
     let mut secret_bytes = [0u8; 24];
     rand::fill(&mut secret_bytes);
     room.secret = hex::encode(secret_bytes);
     state.storage.save_room(&room).map_err(|e| e.to_string())?;
-
-    // Restart endpoint so old ALPN & old invite codes immediately stop working
-    let node = restart_node(&state, &app).await?;
-    let known = state.storage.list_known_peers().unwrap_or_default();
-    let invite = encode_invite(&room, Some(node.self_endpoint_info(&profile)), &known)
-        .map_err(|e| e.to_string())?;
-    node.emit_peers_snapshot().await;
+    start_or_restart_signaling(&state, &app).await;
+    let invite = encode_invite(&room).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({ "room": room, "inviteCode": invite }))
 }
 
@@ -865,9 +1128,13 @@ async fn open_file_default(path: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let storage = Arc::new(storage::Storage::open().expect("Failed to initialize SQLite storage"));
+    let local_peer_id = resolve_local_peer_id(&storage);
     let app_state = Arc::new(AppState {
         storage,
-        node: RwLock::new(None),
+        local_peer_id,
+        signaling: RwLock::new(None),
+        recent_logs: Arc::new(RwLock::new(Vec::new())),
+        incoming_transfers: RwLock::new(HashMap::new()),
     });
 
     let state_for_exit = app_state.clone();
@@ -882,21 +1149,31 @@ pub fn run() {
             create_room,
             join_room_by_invite,
             get_invite_code,
+            send_signal,
+            upsert_known_peer,
+            is_peer_trusted,
+            is_peer_blocked,
+            log_network_event,
             send_message,
+            persist_incoming_message,
+            persist_incoming_reaction,
+            get_sync_manifest,
+            get_sync_bundle,
             send_clipboard_image,
             toggle_reaction,
             search_messages,
-            download_attachment,
             read_image_data_url,
-            send_rtc_signal,
-            set_voice_state,
+            get_file_source_meta,
+            read_source_chunk,
+            begin_incoming_file,
+            append_incoming_file_chunk,
+            finish_incoming_file,
+            get_local_update_offer,
             save_settings,
             get_network_diagnostics,
-            reconnect_all_peers,
             check_for_updates,
-            download_and_install_update,
+            download_and_install_github_update,
             register_local_update_installer,
-            resolve_pending_peer,
             block_peer,
             unblock_peer,
             list_blocked_peers,
@@ -904,26 +1181,19 @@ pub fn run() {
             reveal_in_folder,
             open_file_default,
         ])
-        .on_window_event({
-            let exiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            move |window, event| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    if !exiting.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        api.prevent_close();
-                        let st = state_for_exit.clone();
-                        let win = window.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Some(node) = st.node.read().await.clone() {
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_millis(600),
-                                    node.shutdown(),
-                                )
-                                .await;
-                            }
-                            let _ = win.close();
-                        });
+        .on_window_event(move |_window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                let st = state_for_exit.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(sig) = st.signaling.read().await.clone() {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            sig.publish(None, "leave".to_string(), serde_json::json!({})),
+                        )
+                        .await;
+                        sig.stop();
                     }
-                }
+                });
             }
         })
         .setup(|app| {

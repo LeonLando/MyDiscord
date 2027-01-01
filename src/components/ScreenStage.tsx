@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Maximize2, Monitor, Volume2, VolumeX, X } from "lucide-react";
-import type { StreamStats } from "../hooks/useWebRTC";
+import type { StreamStats } from "../hooks/useMesh";
 
 export interface StreamSourceItem {
   id: string;
