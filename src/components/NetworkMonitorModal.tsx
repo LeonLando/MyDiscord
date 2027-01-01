@@ -81,6 +81,7 @@ export function NetworkMonitorModal({
   const [snap, setSnap] = useState<RoomTrafficSnapshot | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [relayUrl, setRelayUrl] = useState("https://ntfy.sh");
+  const [channelTag, setChannelTag] = useState("");
   const [copied, setCopied] = useState(false);
 
   const refresh = async () => {
@@ -91,8 +92,16 @@ export function NetworkMonitorModal({
       ]);
       setSnap(s);
       if (d) {
-        setLogs(d.recentLogs || []);
+        const recent = d.recentLogs || [];
+        setLogs(recent);
         if (d.localRelayUrl) setRelayUrl(d.localRelayUrl);
+        for (let i = recent.length - 1; i >= 0; i--) {
+          const m = recent[i].match(/канал\s+(mydc_[a-zA-Z0-9]+)/);
+          if (m) {
+            setChannelTag(m[1]);
+            break;
+          }
+        }
       }
     } catch {}
   };
@@ -109,7 +118,7 @@ export function NetworkMonitorModal({
     const lines: string[] = [
       `MyDiscord Сеть и обмен`,
       `Вы: ${snap.localName} (${snap.localPeerId.slice(0, 8)}) | в голосе: ${snap.localInVoice ? "да" : "нет"} | микрофон: ${snap.localMicLabel || "-"} (level=${snap.localMicLevel.toFixed(4)}, усиление=${Math.round(snap.localMicGain * 100)}%)`,
-      `Сигналинг: ${snap.signalingOnline ? "подключён" : "нет"} (${relayUrl})`,
+      `Сигналинг: ${snap.signalingOnline ? "подключён" : "нет"} (${relayUrl}${channelTag ? `, канал ${channelTag}` : ""})`,
       `Координатор комнаты: ${snap.coordinatorName}`,
       ``,
     ];
@@ -162,7 +171,9 @@ export function NetworkMonitorModal({
               <div className="diag-stat-value" style={{ color: snap?.signalingOnline ? "var(--green)" : "var(--red)" }}>
                 {snap ? (snap.signalingOnline ? "Подключён" : "Нет связи") : "..."}
               </div>
-              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>{relayUrl}</div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                {relayUrl}{channelTag ? ` · ${channelTag}` : ""}
+              </div>
             </div>
             <div className="diag-stat">
               <div className="diag-stat-label">Держит комнату (автоперенос)</div>

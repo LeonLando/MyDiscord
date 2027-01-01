@@ -114,6 +114,7 @@ export default function App() {
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const autoImageTriedRef = useRef<Set<string>>(new Set());
   const settingsRef = useRef<AppSettings | null>(null);
   settingsRef.current = settings;
 
@@ -499,29 +500,51 @@ export default function App() {
     }
   };
 
-  const handleDownloadAttachment = async (att: AttachmentInfo) => {
-    setFileProgress((prev) => ({ ...prev, [att.id]: 1 }));
-    try {
-      const path = await rtc.downloadAttachment(att);
-      setFileProgress((prev) => ({ ...prev, [att.id]: 100 }));
-      setMessages((prev) =>
-        prev.map((m) => ({
-          ...m,
-          attachments: m.attachments.map((a) =>
-            a.id === att.id ? { ...a, localPath: path } : a
-          ),
-        }))
-      );
-      pushToast(`Скачано: ${att.fileName}`, "success");
-    } catch (e) {
-      setFileProgress((prev) => {
-        const next = { ...prev };
-        delete next[att.id];
-        return next;
-      });
-      pushToast(`Не удалось скачать файл: ${String(e)}`, "error");
+  const handleDownloadAttachment = useCallback(
+    async (att: AttachmentInfo, silent = false) => {
+      setFileProgress((prev) => ({ ...prev, [att.id]: 1 }));
+      try {
+        const path = await rtc.downloadAttachment(att);
+        setFileProgress((prev) => ({ ...prev, [att.id]: 100 }));
+        setMessages((prev) =>
+          prev.map((m) => ({
+            ...m,
+            attachments: m.attachments.map((a) =>
+              a.id === att.id ? { ...a, localPath: path } : a
+            ),
+          }))
+        );
+        if (!silent) pushToast(`Скачано: ${att.fileName}`, "success");
+      } catch (e) {
+        setFileProgress((prev) => {
+          const next = { ...prev };
+          delete next[att.id];
+          return next;
+        });
+        if (!silent) pushToast(`Не удалось скачать файл: ${String(e)}`, "error");
+      }
+    },
+    [pushToast, rtc.downloadAttachment]
+  );
+
+  // Telegram-style auto-download for incoming images (up to 25 MB) as soon as a peer is online
+  const connectedPeerCount = peers.filter((p) => p.connected).length;
+  useEffect(() => {
+    if (connectedPeerCount === 0) {
+      // Allow retry once a friend reconnects
+      autoImageTriedRef.current.clear();
+      return;
     }
-  };
+    for (const m of messages) {
+      for (const att of m.attachments) {
+        if (!att.isImage || att.localPath) continue;
+        if (att.fileSize > 25 * 1024 * 1024) continue;
+        if (autoImageTriedRef.current.has(att.id)) continue;
+        autoImageTriedRef.current.add(att.id);
+        handleDownloadAttachment(att, true);
+      }
+    }
+  }, [messages, connectedPeerCount, handleDownloadAttachment]);
 
   const handleJumpToMessage = (id: string) => {
     const el = document.getElementById(`msg-${id}`);

@@ -475,6 +475,7 @@ export function useMesh({
   const attachRemoteAudio = useCallback((peerId: string, entry: PeerConnEntry, stream: MediaStream) => {
     const vol = settingsRef.current.peerVolumes[peerId] ?? 1.0;
     const deaf = deafenedRef.current;
+    const canHear = inVoiceRef.current && !deaf;
 
     // IMPORTANT (Chromium/WebView2 bug #933677):
     // A remote WebRTC MediaStream produces silence inside WebAudio unless it is also attached
@@ -490,7 +491,7 @@ export function useMesh({
     }
     const audioEl = entry.audioEl;
     audioEl.srcObject = stream;
-    audioEl.muted = deaf || vol > 1.0;
+    audioEl.muted = !canHear || vol > 1.0;
     audioEl.volume = Math.min(1, Math.max(0, vol));
     const sinkId = settingsRef.current.speakerDeviceId;
     if (sinkId && "setSinkId" in audioEl) {
@@ -498,9 +499,13 @@ export function useMesh({
         .setSinkId(sinkId)
         .catch(() => {});
     }
-    audioEl.play().catch((err) => {
-      netLog(`Не удалось запустить воспроизведение голоса (${entry.name}): ${String(err)}`);
-    });
+    if (canHear) {
+      audioEl.play().catch((err) => {
+        netLog(`Не удалось запустить воспроизведение голоса (${entry.name}): ${String(err)}`);
+      });
+    } else {
+      audioEl.pause();
+    }
 
     // Separate WebAudio chain purely for speaking ring (AnalyserNode) + optional >100% boost
     try {
@@ -509,7 +514,7 @@ export function useMesh({
         const boostGain = ctx.createGain();
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
-        boostGain.gain.value = !deaf && vol > 1.0 ? vol : 0;
+        boostGain.gain.value = canHear && vol > 1.0 ? vol : 0;
         boostGain.connect(ctx.destination);
         entry.audioCtx = ctx;
         entry.gainNode = boostGain;
@@ -525,7 +530,7 @@ export function useMesh({
       entry.remoteSourceNode = src;
       if (entry.analyser) src.connect(entry.analyser);
       if (entry.gainNode) {
-        entry.gainNode.gain.value = !deaf && vol > 1.0 ? vol : 0;
+        entry.gainNode.gain.value = canHear && vol > 1.0 ? vol : 0;
         src.connect(entry.gainNode);
       }
     } catch {}
@@ -1422,24 +1427,31 @@ export function useMesh({
     return () => window.clearInterval(id);
   }, []);
 
-  // Apply per-peer volume and deafen live (0-100% direct <audio>, >100% boost via GainNode)
+  // Apply per-peer volume, deafen, AND inVoice state live:
+  // when you leave voice, remote audio MUST stop playing immediately even if friends are still in voice!
   useEffect(() => {
+    const canHear = inVoice && !deafened;
     for (const [peerId, entry] of entriesRef.current.entries()) {
       const vol = settings.peerVolumes[peerId] ?? 1.0;
       if (entry.audioEl) {
-        entry.audioEl.muted = deafened || vol > 1.0;
+        entry.audioEl.muted = !canHear || vol > 1.0;
         entry.audioEl.volume = Math.min(1, Math.max(0, vol));
         if (settings.speakerDeviceId && "setSinkId" in entry.audioEl) {
           (entry.audioEl as unknown as { setSinkId: (id: string) => Promise<void> })
             .setSinkId(settings.speakerDeviceId)
             .catch(() => {});
         }
+        if (canHear && entry.audioEl.srcObject) {
+          entry.audioEl.play().catch(() => {});
+        } else {
+          entry.audioEl.pause();
+        }
       }
       if (entry.gainNode) {
-        entry.gainNode.gain.value = !deafened && vol > 1.0 ? vol : 0;
+        entry.gainNode.gain.value = canHear && vol > 1.0 ? vol : 0;
       }
     }
-  }, [settings.peerVolumes, settings.speakerDeviceId, deafened]);
+  }, [settings.peerVolumes, settings.speakerDeviceId, deafened, inVoice]);
 
   useEffect(() => {
     applyLocalAudioEnabled();
@@ -2056,6 +2068,17 @@ export function useMesh({
     setLocalSpeaking(false);
     setLocalGateOpen(false);
     setLocalSendingRtp(false);
+    setSpeakingPeers({});
+    // Immediately silence & pause every remote peer's audio playback on leave
+    for (const entry of entriesRef.current.values()) {
+      if (entry.audioEl) {
+        entry.audioEl.muted = true;
+        entry.audioEl.pause();
+      }
+      if (entry.gainNode) {
+        entry.gainNode.gain.value = 0;
+      }
+    }
     broadcastVoiceState();
     netLog("Выход из голоса");
   }, [broadcastVoiceState, stopScreenShare]);

@@ -110,6 +110,24 @@ function AttachmentView({
     );
   }
 
+  if (att.isImage && !att.localPath && progress !== undefined && progress < 100) {
+    return (
+      <div
+        className="file-card"
+        style={{ minWidth: 240, maxWidth: 340, flexDirection: "column", alignItems: "stretch", gap: 6 }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--text-subtle)" }}>
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{att.fileName}</span>
+          <span>{Math.round(progress)}%</span>
+        </div>
+        <div className="progress-track" style={{ width: "100%" }}>
+          <div className="progress-fill" style={{ width: `${progress}%` }} />
+        </div>
+        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Загрузка фото ({formatFileSize(att.fileSize)})...</span>
+      </div>
+    );
+  }
+
   return (
     <div className="file-card">
       <div className="file-card-icon">
