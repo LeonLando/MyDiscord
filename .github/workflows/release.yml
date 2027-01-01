@@ -83,16 +83,17 @@ jobs:
           $hash = (Get-FileHash -Path $destExe -Algorithm SHA256).Hash.ToLower()
           [System.IO.File]::WriteAllText("$destExe.sha256", "$hash  $($exe.Name)`n", (New-Object System.Text.UTF8Encoding($false)))
 
-          $notes = (git log -1 --pretty=%B).Trim()
+          $notesLines = git log -1 --pretty=%B
+          $notes = (($notesLines -join "`n")).Trim()
           if ([string]::IsNullOrWhiteSpace($notes)) {
             $notes = "MyDiscord v$ver"
           }
 
-          $meta = @{
-            version  = $ver
-            fileName = $exe.Name
-            sha256   = $hash
-            notes    = $notes
+          $meta = [ordered]@{
+            version  = "$ver"
+            fileName = "$($exe.Name)"
+            sha256   = "$hash"
+            notes    = "$notes"
           } | ConvertTo-Json -Depth 3
           [System.IO.File]::WriteAllText("release-out/latest-meta.json", $meta, (New-Object System.Text.UTF8Encoding($false)))
 

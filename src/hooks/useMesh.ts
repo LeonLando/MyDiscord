@@ -76,6 +76,8 @@ interface PeerConnEntry {
   remoteScreenStream: MediaStream;
   iceRestartTimer?: number;
   pingSentAt?: number;
+  offerId?: string;
+  offerStartedAt?: number;
   joinedAt: number;
   appVersion: string;
   updateOffer: UpdateOffer | null;
@@ -629,6 +631,34 @@ export function useMesh({
           entry.connectionKind = "direct";
         }
         sendOverChatDc(entry, { type: "hello", ...myHelloPayload() });
+        // Catch up voice/screen tracks added while DataChannel was still opening
+        if (localAudioRef.current) {
+          let added = false;
+          for (const track of localAudioRef.current.getAudioTracks()) {
+            if (!entry.pc.getSenders().some((s) => s.track === track)) {
+              entry.pc.addTrack(track, localAudioRef.current);
+              added = true;
+            }
+          }
+          const needsAudioReneg =
+            !added &&
+            entry.pc.signalingState === "stable" &&
+            entry.pc.getTransceivers().some(
+              (t) =>
+                t.sender.track?.kind === "audio" &&
+                t.currentDirection !== "sendrecv" &&
+                t.currentDirection !== "sendonly"
+            );
+          if (needsAudioReneg) {
+            entry.pc
+              .setLocalDescription()
+              .then(() => {
+                sendOverChatDc(entry, { type: "rtc_desc", description: entry.pc.localDescription });
+                netLog(`Отправлен SDP offer (догон голоса) → ${entry.name}`);
+              })
+              .catch(() => {});
+          }
+        }
         try {
           const knownIds = await invoke<string[]>("get_sync_manifest");
           sendOverChatDc(entry, { type: "sync_req", knownIds });
@@ -979,15 +1009,31 @@ export function useMesh({
 
   const initiateBundledOffer = useCallback(
     async (peerId: string, name: string, color: string) => {
+      const existing = entriesRef.current.get(peerId);
+      // Avoid killing an already-open or freshly-started offer attempt (prevents duplicate-offer deadlock!)
+      if (existing) {
+        if (existing.chatDc?.readyState === "open") return;
+        const age = Date.now() - (existing.offerStartedAt || 0);
+        if (age < 7000 && existing.pc.iceConnectionState !== "failed" && existing.pc.connectionState !== "failed") {
+          return;
+        }
+      }
+
       destroyPeerEntry(peerId, false);
       const entry = ensurePeerEntry(peerId, name, color, true);
+      const offerId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      entry.offerId = offerId;
+      entry.offerStartedAt = Date.now();
       try {
         entry.makingOffer = true;
         const offer = await entry.pc.createOffer();
         await entry.pc.setLocalDescription(offer);
         await waitForIceGather(entry.pc, 1800);
+        // Check if this entry was superseded while gathering ICE
+        if (entriesRef.current.get(peerId) !== entry || entry.offerId !== offerId) return;
         netLog(`Отправлен WebRTC Offer → ${name}`);
         await sendSignalSafe(peerId, "rtc_offer", {
+          offerId,
           description: entry.pc.localDescription,
           meta: myHelloPayload(),
         });
@@ -1127,18 +1173,49 @@ export function useMesh({
           return;
         }
         await invoke("upsert_known_peer", { peerId: fromId, name, color }).catch(() => {});
+        const existing = entriesRef.current.get(fromId);
+        const alreadyOpen = existing?.chatDc?.readyState === "open";
+        const recentlyConnecting =
+          !!existing &&
+          Date.now() - (existing.offerStartedAt || 0) < 7000 &&
+          existing.pc.iceConnectionState !== "failed" &&
+          existing.pc.connectionState !== "failed";
+
         netLog(`Получен WebRTC Offer от ${name}`);
+        const incomingOfferId = env.payload.offerId || "";
+        // Ignore duplicate/rapid-fire re-offers while an offer handshake is actively in flight!
+        if (alreadyOpen || (incomingOfferId && existing?.offerId === incomingOfferId) || recentlyConnecting) {
+          netLog(`Пропущен повторный Offer от ${name} (уже подключаемся)`);
+          return;
+        }
+
         destroyPeerEntry(fromId, false);
         const entry = ensurePeerEntry(fromId, name, color, false);
-        await entry.pc.setRemoteDescription(env.payload.description);
-        await entry.pc.setLocalDescription();
-        await waitForIceGather(entry.pc, 1800);
-        await sendSignalSafe(fromId, "rtc_answer", {
-          description: entry.pc.localDescription,
-          meta: myHelloPayload(),
-        });
+        entry.offerId = incomingOfferId;
+        entry.offerStartedAt = Date.now();
+        try {
+          await entry.pc.setRemoteDescription(env.payload.description);
+          await entry.pc.setLocalDescription();
+          await waitForIceGather(entry.pc, 1800);
+          if (entriesRef.current.get(fromId) !== entry) return;
+          netLog(`Отправлен WebRTC Answer → ${name}`);
+          await sendSignalSafe(fromId, "rtc_answer", {
+            offerId: incomingOfferId,
+            description: entry.pc.localDescription,
+            meta: myHelloPayload(),
+          });
+        } catch (e) {
+          netLog(`Ошибка обработки Offer от ${name}: ${String(e)}`);
+          entry.lastError = String(e);
+          syncPeersUI();
+        }
       } else if (env.kind === "rtc_answer" && env.payload?.description) {
         const entry = entriesRef.current.get(fromId);
+        const ansOfferId = env.payload.offerId || "";
+        if (entry && entry.offerId && ansOfferId && entry.offerId !== ansOfferId) {
+          netLog(`Пропущен устаревший Answer от ${entry.name}`);
+          return;
+        }
         if (entry && entry.pc.signalingState === "have-local-offer") {
           netLog(`Получен WebRTC Answer от ${entry.name}`);
           await entry.pc.setRemoteDescription(env.payload.description).catch((e) => {
@@ -1362,9 +1439,15 @@ export function useMesh({
   }, [myHelloPayload, sendOverChatDc]);
 
   const reconnectAll = useCallback(async () => {
+    // Clear stale failed/stuck offer guards when user explicitly presses Refresh
+    for (const [id, entry] of entriesRef.current.entries()) {
+      if (entry.chatDc?.readyState !== "open") {
+        destroyPeerEntry(id, false);
+      }
+    }
     announcedRoomRef.current = roomIdRef.current;
     await sendAnnounce(null, "announce");
-  }, [sendAnnounce]);
+  }, [destroyPeerEntry, sendAnnounce]);
 
   const resolvePending = useCallback(
     async (peerId: string, action: "approve" | "reject" | "block") => {

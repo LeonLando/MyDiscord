@@ -29,7 +29,8 @@ struct LatestMetaJson {
     version: String,
     file_name: String,
     sha256: Option<String>,
-    notes: Option<String>,
+    // Tolerate either a string or an array of lines (older GH Actions PowerShell output)
+    notes: Option<serde_json::Value>,
 }
 
 pub fn parse_version(v: &str) -> Option<Version> {
@@ -184,8 +185,17 @@ pub async fn check_github_release(repo: &str) -> Result<UpdateCheckResult> {
                     preferred_name = Some(meta.file_name);
                     sha256 = meta.sha256;
                     if let Some(n) = meta.notes {
-                        if !n.trim().is_empty() {
-                            notes = n;
+                        let text = match n {
+                            serde_json::Value::String(s) => s,
+                            serde_json::Value::Array(arr) => arr
+                                .into_iter()
+                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            _ => String::new(),
+                        };
+                        if !text.trim().is_empty() {
+                            notes = text.trim().to_string();
                         }
                     }
                 }
