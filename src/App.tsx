@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  Activity,
   Check,
   Copy,
   Crown,
@@ -49,6 +50,7 @@ import { WelcomeModal } from "./components/WelcomeModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { ScreenStage, type StreamSourceItem } from "./components/ScreenStage";
 import { MessageItem } from "./components/MessageItem";
+import { NetworkMonitorModal } from "./components/NetworkMonitorModal";
 
 function playBeep(freq = 540, duration = 0.08) {
   try {
@@ -91,6 +93,7 @@ export default function App() {
 
   // Modals / Popovers
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [monitorOpen, setMonitorOpen] = useState(false);
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [joinOtherCode, setJoinOtherCode] = useState("");
@@ -966,7 +969,36 @@ export default function App() {
             </span>
           </div>
 
-          <div className="topbar-right">
+          <div className="topbar-right" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              className="btn btn-secondary"
+              style={{
+                padding: "5px 10px",
+                fontSize: 12,
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                whiteSpace: "nowrap",
+              }}
+              onClick={() => setMonitorOpen(true)}
+              title="Отслеживать состояние сети, пакетов и обмена данными"
+            >
+              <span
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: "50%",
+                  background:
+                    connectedPeers.length > 0
+                      ? "var(--green)"
+                      : rtc.signalingOnline
+                      ? "var(--yellow)"
+                      : "var(--red)",
+                }}
+              />
+              <Activity size={13} />
+              Сеть
+            </button>
             <div className="search-box">
               <Search size={14} className="search-icon-left" />
               <input
@@ -1327,6 +1359,17 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Network & Traffic Monitor modal */}
+      {monitorOpen && (
+        <NetworkMonitorModal
+          getSnapshot={rtc.getTrafficSnapshot}
+          onReconnectAll={rtc.reconnectAll}
+          onRestartPeer={(pid) => rtc.restartPeerIce(pid)}
+          onToast={pushToast}
+          onClose={() => setMonitorOpen(false)}
+        />
       )}
 
       {/* Settings modal */}

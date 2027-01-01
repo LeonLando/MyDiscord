@@ -10,6 +10,7 @@ import type {
   UpdateOffer,
   UserProfile,
 } from "../types";
+import type { PeerTrafficSnapshot, RoomTrafficSnapshot } from "../components/NetworkMonitorModal";
 
 export interface StreamStats {
   width: number;
@@ -78,6 +79,7 @@ interface PeerConnEntry {
   pingSentAt?: number;
   offerId?: string;
   offerStartedAt?: number;
+  offerCandidatesSummary?: string;
   joinedAt: number;
   appVersion: string;
   updateOffer: UpdateOffer | null;
@@ -120,7 +122,7 @@ function buildIceConfig(settings: AppSettings): RTCConfiguration {
   };
 }
 
-function waitForIceGather(pc: RTCPeerConnection, timeoutMs = 1800): Promise<void> {
+function waitForIceGather(pc: RTCPeerConnection, timeoutMs = 2600): Promise<void> {
   if (pc.iceGatheringState === "complete") return Promise.resolve();
   return new Promise((resolve) => {
     let done = false;
@@ -149,6 +151,14 @@ function resolutionConstraints(res: string, fps: number): MediaTrackConstraints 
     base.height = { ideal: 1080, max: 1080 };
   }
   return base;
+}
+
+function summarizeCandidates(sdp?: string | null): string {
+  if (!sdp) return "0";
+  const host = (sdp.match(/typ host/g) || []).length;
+  const srflx = (sdp.match(/typ srflx/g) || []).length;
+  const relay = (sdp.match(/typ relay/g) || []).length;
+  return `host=${host} srflx=${srflx} relay=${relay}`;
 }
 
 function netLog(msg: string) {
@@ -948,6 +958,7 @@ export function useMesh({
 
       pc.oniceconnectionstatechange = () => {
         const st = pc.iceConnectionState;
+        netLog(`ICE ${entry.name}: ${st}`);
         setIceStates((prev) => ({
           ...prev,
           [peerId]: { state: st, kind: prev[peerId]?.kind || "" },
@@ -1028,10 +1039,12 @@ export function useMesh({
         entry.makingOffer = true;
         const offer = await entry.pc.createOffer();
         await entry.pc.setLocalDescription(offer);
-        await waitForIceGather(entry.pc, 1800);
+        await waitForIceGather(entry.pc, 2600);
         // Check if this entry was superseded while gathering ICE
         if (entriesRef.current.get(peerId) !== entry || entry.offerId !== offerId) return;
-        netLog(`Отправлен WebRTC Offer → ${name}`);
+        const candSum = summarizeCandidates(entry.pc.localDescription?.sdp);
+        entry.offerCandidatesSummary = candSum;
+        netLog(`Отправлен WebRTC Offer → ${name} (${candSum})`);
         await sendSignalSafe(peerId, "rtc_offer", {
           offerId,
           description: entry.pc.localDescription,
@@ -1196,9 +1209,11 @@ export function useMesh({
         try {
           await entry.pc.setRemoteDescription(env.payload.description);
           await entry.pc.setLocalDescription();
-          await waitForIceGather(entry.pc, 1800);
+          await waitForIceGather(entry.pc, 2600);
           if (entriesRef.current.get(fromId) !== entry) return;
-          netLog(`Отправлен WebRTC Answer → ${name}`);
+          const candSum = summarizeCandidates(entry.pc.localDescription?.sdp);
+          entry.offerCandidatesSummary = candSum;
+          netLog(`Отправлен WebRTC Answer → ${name} (${candSum})`);
           await sendSignalSafe(fromId, "rtc_answer", {
             offerId: incomingOfferId,
             description: entry.pc.localDescription,
@@ -1758,6 +1773,160 @@ export function useMesh({
     announcedRoomRef.current = null;
   }, [destroyPeerEntry]);
 
+  const getTrafficSnapshot = useCallback(async (): Promise<RoomTrafficSnapshot> => {
+    const candidates: Array<{ joinedAt: number; id: string; name: string }> = [
+      {
+        joinedAt: localJoinedAtRef.current,
+        id: localPeerIdRef.current,
+        name: profileRef.current?.name || "Вы",
+      },
+    ];
+    for (const [id, entry] of entriesRef.current.entries()) {
+      if (entry.chatDc?.readyState === "open") {
+        candidates.push({ joinedAt: entry.joinedAt || Date.now(), id, name: entry.name });
+      }
+    }
+    candidates.sort((a, b) => a.joinedAt - b.joinedAt || a.id.localeCompare(b.id));
+    const coord = candidates[0];
+
+    const peerIds = new Set<string>([
+      ...knownPeersRef.current.keys(),
+      ...entriesRef.current.keys(),
+    ]);
+    peerIds.delete(localPeerIdRef.current);
+
+    const outPeers: PeerTrafficSnapshot[] = [];
+    for (const pid of peerIds) {
+      const entry = entriesRef.current.get(pid);
+      const known = knownPeersRef.current.get(pid);
+      if (!entry) {
+        outPeers.push({
+          peerId: pid,
+          name: known?.name || "Друг",
+          color: known?.color || "#5865F2",
+          connected: false,
+          isCoordinator: coord?.id === pid,
+          connectionKind: known?.connectionKind || "offline",
+          rttMs: null,
+          iceState: "closed",
+          pcState: "closed",
+          sigState: "closed",
+          chatDcState: "closed",
+          filesDcState: "closed",
+          localPairType: "",
+          remotePairType: "",
+          localAddr: "",
+          remoteAddr: "",
+          offerCandidates: "",
+          audioBytesSent: 0,
+          audioBytesRecv: 0,
+          audioPacketsRecv: 0,
+          audioPacketsLost: 0,
+          audioLevel: 0,
+          videoBytesSent: 0,
+          videoBytesRecv: 0,
+          dcBytesSent: 0,
+          dcBytesRecv: 0,
+          inVoice: false,
+          muted: false,
+          lastError: known?.lastError || null,
+        });
+        continue;
+      }
+
+      let localPairType = "";
+      let remotePairType = "";
+      let localAddr = "";
+      let remoteAddr = "";
+      let audioBytesSent = 0;
+      let audioBytesRecv = 0;
+      let audioPacketsRecv = 0;
+      let audioPacketsLost = 0;
+      let audioLevel = 0;
+      let videoBytesSent = 0;
+      let videoBytesRecv = 0;
+      let dcBytesSent = 0;
+      let dcBytesRecv = 0;
+
+      try {
+        const stats = await entry.pc.getStats();
+        let activePair: any = null;
+        stats.forEach((r: any) => {
+          if (r.type === "candidate-pair" && r.nominated && (r.state === "succeeded" || !activePair)) {
+            activePair = r;
+          } else if (r.type === "outbound-rtp" && r.kind === "audio") {
+            audioBytesSent += r.bytesSent || 0;
+          } else if (r.type === "inbound-rtp" && r.kind === "audio") {
+            audioBytesRecv += r.bytesReceived || 0;
+            audioPacketsRecv += r.packetsReceived || 0;
+            audioPacketsLost += r.packetsLost || 0;
+            if (typeof r.audioLevel === "number") audioLevel = Math.max(audioLevel, r.audioLevel);
+          } else if (r.type === "outbound-rtp" && r.kind === "video") {
+            videoBytesSent += r.bytesSent || 0;
+          } else if (r.type === "inbound-rtp" && r.kind === "video") {
+            videoBytesRecv += r.bytesReceived || 0;
+          } else if (r.type === "data-channel") {
+            dcBytesSent += r.bytesSent || 0;
+            dcBytesRecv += r.bytesReceived || 0;
+          }
+        });
+        if (activePair) {
+          const lc: any = stats.get(activePair.localCandidateId);
+          const rc: any = stats.get(activePair.remoteCandidateId);
+          if (lc) {
+            localPairType = lc.candidateType || "";
+            localAddr = `${lc.address || lc.ip || ""}:${lc.port || ""}`;
+          }
+          if (rc) {
+            remotePairType = rc.candidateType || "";
+            remoteAddr = `${rc.address || rc.ip || ""}:${rc.port || ""}`;
+          }
+        }
+      } catch {}
+
+      outPeers.push({
+        peerId: pid,
+        name: entry.name,
+        color: entry.color,
+        connected: entry.chatDc?.readyState === "open",
+        isCoordinator: coord?.id === pid,
+        connectionKind: entry.connectionKind,
+        rttMs: entry.rttMs,
+        iceState: entry.pc.iceConnectionState,
+        pcState: entry.pc.connectionState || "new",
+        sigState: entry.pc.signalingState,
+        chatDcState: entry.chatDc?.readyState || "closed",
+        filesDcState: entry.filesDc?.readyState || "closed",
+        localPairType,
+        remotePairType,
+        localAddr,
+        remoteAddr,
+        offerCandidates: entry.offerCandidatesSummary || "",
+        audioBytesSent,
+        audioBytesRecv,
+        audioPacketsRecv,
+        audioPacketsLost,
+        audioLevel,
+        videoBytesSent,
+        videoBytesRecv,
+        dcBytesSent,
+        dcBytesRecv,
+        inVoice: entry.inVoice,
+        muted: entry.muted,
+        lastError: entry.lastError,
+      });
+    }
+
+    return {
+      signalingOnline,
+      coordinatorPeerId: coord?.id || localPeerIdRef.current,
+      coordinatorName: coord?.name || profileRef.current?.name || "Вы",
+      localPeerId: localPeerIdRef.current,
+      localName: profileRef.current?.name || "Вы",
+      peers: outPeers,
+    };
+  }, [signalingOnline]);
+
   return {
     peers,
     pendingRequests,
@@ -1787,6 +1956,7 @@ export function useMesh({
     downloadViaP2P,
     downloadAttachment,
     getPeerUpdateOffers,
+    getTrafficSnapshot,
     resetForRoom,
   };
 }
