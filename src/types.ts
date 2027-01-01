@@ -20,6 +20,7 @@ export interface RoomConfig {
   secret: string;
   bootstrapPeers: PeerEndpointInfo[];
   customRelayUrl: string | null;
+  color?: string | null;
   createdAt: number;
 }
 
@@ -31,13 +32,17 @@ export interface IceServerSetting {
 
 export interface AppSettings {
   micDeviceId: string;
+  micDeviceLabel?: string;
   speakerDeviceId: string;
   noiseSuppression: boolean;
-  noiseSuppressionMode?: "rnnoise" | "browser" | "off" | string;
+  noiseSuppressionMode?: "rnnoise" | "gtcrn" | "browser" | "off" | string;
   echoCancellation: boolean;
   autoGainControl: boolean;
   inputMode: "vad" | "ptt" | string;
   pttKey: string;
+  globalPttEnabled?: boolean;
+  globalMuteKey?: string;
+  globalDeafenKey?: string;
   vadThreshold: number;
   micGain?: number;
   peerVolumes: Record<string, number>;
@@ -46,10 +51,12 @@ export interface AppSettings {
   screenFps: number;
   screenShareAudio: boolean;
   showStreamStats: boolean;
+  streamVolume?: number;
 
   networkMode: "auto" | "lan_only" | "relay_preferred" | string;
   enableLanDiscovery: boolean;
   customRelayUrl: string;
+  backupRelayUrls?: string[];
   stunServers: string[];
   turnServer: IceServerSetting | null;
   autoReconnect: boolean;
@@ -65,6 +72,8 @@ export interface AppSettings {
   notifyPeerJoin: boolean;
   compactMode: boolean;
   soundEffects: boolean;
+  closeToTray?: boolean;
+  showOverlay?: boolean;
 }
 
 export interface AttachmentInfo {
@@ -98,6 +107,10 @@ export interface ChatMessage {
   content: string;
   replyToId: string | null;
   createdAt: number;
+  editedAt?: number | null;
+  deleted?: boolean;
+  pinned?: boolean;
+  delivered?: boolean;
   attachments: AttachmentInfo[];
   reactions: ReactionInfo[];
 }

@@ -100,6 +100,11 @@ impl Storage {
             );
             "#,
         )?;
+        // Idempotent column migrations for edit/delete/pin/delivery tracking
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN edited_at INTEGER", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0", []);
         Ok(())
     }
 
@@ -338,8 +343,8 @@ impl Storage {
         let tx = conn.transaction()?;
         let changed = tx.execute(
             r#"
-            INSERT OR IGNORE INTO messages(id, room_id, author_id, author_name, author_color, content, reply_to_id, created_at)
-            VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            INSERT OR IGNORE INTO messages(id, room_id, author_id, author_name, author_color, content, reply_to_id, created_at, edited_at, deleted, pinned, delivered)
+            VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             "#,
             params![
                 msg.id,
@@ -349,7 +354,11 @@ impl Storage {
                 msg.author_color,
                 msg.content,
                 msg.reply_to_id,
-                msg.created_at
+                msg.created_at,
+                msg.edited_at,
+                if msg.deleted { 1 } else { 0 },
+                if msg.pinned { 1 } else { 0 },
+                if msg.delivered { 1 } else { 0 }
             ],
         )?;
 
@@ -456,11 +465,47 @@ impl Storage {
         }
     }
 
+    pub fn edit_message(&self, message_id: &str, content: &str, edited_at: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE messages SET content = ?1, edited_at = ?2 WHERE id = ?3 AND deleted = 0",
+            params![content, edited_at, message_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_message(&self, message_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE messages SET content = '', deleted = 1, pinned = 0 WHERE id = ?1",
+            params![message_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn pin_message(&self, message_id: &str, pinned: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE messages SET pinned = ?1 WHERE id = ?2 AND deleted = 0",
+            params![if pinned { 1 } else { 0 }, message_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn mark_message_delivered(&self, message_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET delivered = 1 WHERE id = ?1",
+            params![message_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_messages(&self, room_id: &str, limit: usize) -> Result<Vec<ChatMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, room_id, author_id, author_name, author_color, content, reply_to_id, created_at
+            SELECT id, room_id, author_id, author_name, author_color, content, reply_to_id, created_at, edited_at, deleted, pinned, delivered
             FROM messages
             WHERE room_id = ?1
             ORDER BY created_at DESC
@@ -477,6 +522,10 @@ impl Storage {
                 content: row.get(5)?,
                 reply_to_id: row.get(6)?,
                 created_at: row.get(7)?,
+                edited_at: row.get(8)?,
+                deleted: row.get::<_, i64>(9)? != 0,
+                pinned: row.get::<_, i64>(10)? != 0,
+                delivered: row.get::<_, i64>(11)? != 0,
                 attachments: Vec::new(),
                 reactions: Vec::new(),
             })
@@ -568,10 +617,10 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             r#"
-            SELECT DISTINCT m.id, m.room_id, m.author_id, m.author_name, m.author_color, m.content, m.reply_to_id, m.created_at
+            SELECT DISTINCT m.id, m.room_id, m.author_id, m.author_name, m.author_color, m.content, m.reply_to_id, m.created_at, m.edited_at, m.deleted, m.pinned, m.delivered
             FROM messages m
             LEFT JOIN attachments a ON a.message_id = m.id
-            WHERE m.room_id = ?1
+            WHERE m.room_id = ?1 AND m.deleted = 0
               AND (LOWER(m.content) LIKE ?2 OR LOWER(m.author_name) LIKE ?2 OR LOWER(COALESCE(a.file_name, '')) LIKE ?2)
             ORDER BY m.created_at DESC
             LIMIT ?3
@@ -587,6 +636,10 @@ impl Storage {
                 content: row.get(5)?,
                 reply_to_id: row.get(6)?,
                 created_at: row.get(7)?,
+                edited_at: row.get(8)?,
+                deleted: row.get::<_, i64>(9)? != 0,
+                pinned: row.get::<_, i64>(10)? != 0,
+                delivered: row.get::<_, i64>(11)? != 0,
                 attachments: Vec::new(),
                 reactions: Vec::new(),
             })

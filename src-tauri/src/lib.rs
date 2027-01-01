@@ -1,3 +1,4 @@
+mod hotkeys;
 mod models;
 mod signaling;
 mod storage;
@@ -5,6 +6,7 @@ mod updater;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use hotkeys::HotkeyConfig;
 use models::{
     AppSettings, AttachmentInfo, BlockedPeer, BootstrapState, ChatMessage, LocalUpdateArtifact,
     NetworkDiagnostics, PeerEndpointInfo, PeerStatus, ReactionInfo, RoomConfig, UpdateCheckResult,
@@ -14,8 +16,11 @@ use sha2::{Digest, Sha256};
 use signaling::{decode_invite, encode_invite, SignalingClient, DEFAULT_SIGNALING_URL};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 
@@ -36,6 +41,8 @@ struct AppState {
     signaling: RwLock<Option<Arc<SignalingClient>>>,
     recent_logs: Arc<RwLock<Vec<String>>>,
     incoming_transfers: RwLock<HashMap<String, IncomingTransfer>>,
+    hotkey_config: Arc<RwLock<HotkeyConfig>>,
+    quitting: AtomicBool,
 }
 
 fn resolve_local_peer_id(storage: &storage::Storage) -> String {
@@ -68,6 +75,7 @@ async fn start_or_restart_signaling(
         state.local_peer_id.clone(),
         room,
         &custom_url,
+        settings.backup_relay_urls.clone(),
         state.storage.clone(),
         app.clone(),
         state.recent_logs.clone(),
@@ -209,6 +217,7 @@ async fn create_room(
         secret: hex::encode(secret_bytes),
         bootstrap_peers: vec![],
         custom_relay_url: custom_relay,
+        color: None,
         created_at: chrono::Utc::now().timestamp_millis(),
     };
     let _ = state.storage.clear_known_peers();
@@ -500,6 +509,10 @@ async fn send_message(
         content: trimmed,
         reply_to_id,
         created_at: chrono::Utc::now().timestamp_millis(),
+        edited_at: None,
+        deleted: false,
+        pinned: false,
+        delivered: false,
         attachments,
         reactions: vec![],
     };
@@ -546,6 +559,106 @@ async fn persist_incoming_reaction(
         .storage
         .upsert_reaction(&reaction)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn edit_message(
+    state: State<'_, Arc<AppState>>,
+    message_id: String,
+    content: String,
+    edited_at: Option<i64>,
+) -> Result<i64, String> {
+    let ts = edited_at.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    state
+        .storage
+        .edit_message(&message_id, content.trim(), ts)
+        .map_err(|e| e.to_string())?;
+    Ok(ts)
+}
+
+#[tauri::command]
+async fn delete_message(
+    state: State<'_, Arc<AppState>>,
+    message_id: String,
+) -> Result<(), String> {
+    state
+        .storage
+        .delete_message(&message_id)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn pin_message(
+    state: State<'_, Arc<AppState>>,
+    message_id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    state
+        .storage
+        .pin_message(&message_id, pinned)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn mark_message_delivered(
+    state: State<'_, Arc<AppState>>,
+    message_id: String,
+) -> Result<(), String> {
+    state
+        .storage
+        .mark_message_delivered(&message_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_room_color(
+    state: State<'_, Arc<AppState>>,
+    room_id: String,
+    color: String,
+) -> Result<Vec<RoomConfig>, String> {
+    let mut rooms = state.storage.list_rooms().map_err(|e| e.to_string())?;
+    if let Some(r) = rooms.iter_mut().find(|r| r.room_id == room_id) {
+        r.color = Some(color);
+        let cloned = r.clone();
+        let active_id = state.storage.get_room().ok().flatten().map(|x| x.room_id);
+        if active_id.as_deref() == Some(&room_id) {
+            state.storage.save_room(&cloned).map_err(|e| e.to_string())?;
+        } else {
+            state.storage.upsert_room(&cloned).map_err(|e| e.to_string())?;
+        }
+    }
+    state.storage.list_rooms().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn read_video_data_url(
+    state: State<'_, Arc<AppState>>,
+    attachment_id: String,
+) -> Result<Option<String>, String> {
+    let att = match state
+        .storage
+        .get_attachment(&attachment_id)
+        .map_err(|e| e.to_string())?
+    {
+        Some(a) => a,
+        None => return Ok(None),
+    };
+    let path = match att.local_path {
+        Some(p) if Path::new(&p).exists() => p,
+        _ => return Ok(None),
+    };
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > 40 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    Ok(Some(format!(
+        "data:{};base64,{}",
+        att.mime_type,
+        STANDARD.encode(bytes)
+    )))
 }
 
 #[tauri::command]
@@ -769,6 +882,25 @@ async fn read_source_chunk(
 }
 
 #[tauri::command]
+async fn get_partial_file_size(
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+    id: String,
+    file_name: String,
+) -> Result<u64, String> {
+    let safe_name = Path::new(&file_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let tmp_path = if kind == "update" {
+        state.storage.updates_dir.join(format!("{safe_name}.part"))
+    } else {
+        state.storage.files_dir.join(format!("att_{id}.part"))
+    };
+    Ok(std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0))
+}
+
+#[tauri::command]
 async fn begin_incoming_file(
     state: State<'_, Arc<AppState>>,
     transfer_id: String,
@@ -778,7 +910,9 @@ async fn begin_incoming_file(
     is_update: bool,
     version: String,
     notes: String,
-) -> Result<(), String> {
+    attachment_id: Option<String>,
+    resume_offset: Option<u64>,
+) -> Result<u64, String> {
     let safe_name = Path::new(&file_name)
         .file_name()
         .and_then(|s| s.to_str())
@@ -789,18 +923,30 @@ async fn begin_incoming_file(
             state.storage.updates_dir.join(safe_name),
         )
     } else {
+        let part_name = if let Some(ref aid) = attachment_id {
+            format!("att_{aid}.part")
+        } else {
+            format!("{transfer_id}.part")
+        };
         (
-            state.storage.files_dir.join(format!("{transfer_id}.part")),
+            state.storage.files_dir.join(part_name),
             state
                 .storage
                 .files_dir
                 .join(format!("{}_{}", &transfer_id[..8.min(transfer_id.len())], safe_name)),
         )
     };
-    let f = tokio::fs::File::create(&tmp_path)
-        .await
-        .map_err(|e| e.to_string())?;
-    drop(f);
+    let req_offset = resume_offset.unwrap_or(0);
+    let existing_len = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+    let effective_offset = if req_offset > 0 && existing_len == req_offset && existing_len < file_size {
+        existing_len
+    } else {
+        let f = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        drop(f);
+        0
+    };
     state.incoming_transfers.write().await.insert(
         transfer_id,
         IncomingTransfer {
@@ -814,7 +960,7 @@ async fn begin_incoming_file(
             file_size,
         },
     );
-    Ok(())
+    Ok(effective_offset)
 }
 
 #[tauri::command]
@@ -911,19 +1057,71 @@ async fn save_settings(
     app: AppHandle,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let prev_url = state
-        .storage
-        .get_settings()
-        .map(|s| s.custom_relay_url)
-        .unwrap_or_default();
+    let prev = state.storage.get_settings().unwrap_or_default();
     state
         .storage
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
-    if prev_url.trim() != settings.custom_relay_url.trim() {
+    *state.hotkey_config.write().await = HotkeyConfig::from_settings(&settings);
+    if prev.custom_relay_url.trim() != settings.custom_relay_url.trim()
+        || prev.backup_relay_urls != settings.backup_relay_urls
+    {
         start_or_restart_signaling(&state, &app).await;
     }
     Ok(settings)
+}
+
+#[tauri::command]
+async fn set_overlay_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    if !visible {
+        if let Some(win) = app.get_webview_window("overlay") {
+            let _ = win.hide();
+        }
+        return Ok(());
+    }
+    if let Some(win) = app.get_webview_window("overlay") {
+        let _ = win.show();
+        return Ok(());
+    }
+    let win = WebviewWindowBuilder::new(
+        &app,
+        "overlay",
+        WebviewUrl::App("index.html?mode=overlay".into()),
+    )
+    .title("MyDiscord Overlay")
+    .inner_size(240.0, 220.0)
+    .position(18.0, 18.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .build()
+    .map_err(|e| e.to_string())?;
+    let _ = win.set_ignore_cursor_events(true);
+    Ok(())
+}
+
+#[tauri::command]
+async fn update_overlay_state(app: AppHandle, items: serde_json::Value) -> Result<(), String> {
+    let _ = app.emit("overlay-speaking", items);
+    Ok(())
+}
+
+#[tauri::command]
+async fn quit_app(state: State<'_, Arc<AppState>>, app: AppHandle) -> Result<(), String> {
+    state.quitting.store(true, Ordering::Relaxed);
+    if let Some(sig) = state.signaling.read().await.clone() {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(350),
+            sig.publish(None, "leave".to_string(), serde_json::json!({})),
+        )
+        .await;
+        sig.stop();
+    }
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1204,15 +1402,20 @@ async fn open_file_default(path: String) -> Result<(), String> {
 pub fn run() {
     let storage = Arc::new(storage::Storage::open().expect("Failed to initialize SQLite storage"));
     let local_peer_id = resolve_local_peer_id(&storage);
+    let init_settings = storage.get_settings().unwrap_or_default();
+    let hotkey_config = Arc::new(RwLock::new(HotkeyConfig::from_settings(&init_settings)));
     let app_state = Arc::new(AppState {
         storage,
         local_peer_id,
         signaling: RwLock::new(None),
         recent_logs: Arc::new(RwLock::new(Vec::new())),
         incoming_transfers: RwLock::new(HashMap::new()),
+        hotkey_config: hotkey_config.clone(),
+        quitting: AtomicBool::new(false),
     });
 
     let state_for_exit = app_state.clone();
+    let state_for_tray = app_state.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1225,6 +1428,7 @@ pub fn run() {
             join_room_by_invite,
             switch_room,
             remove_room,
+            set_room_color,
             get_invite_code,
             send_signal,
             upsert_known_peer,
@@ -1234,19 +1438,28 @@ pub fn run() {
             send_message,
             persist_incoming_message,
             persist_incoming_reaction,
+            edit_message,
+            delete_message,
+            pin_message,
+            mark_message_delivered,
             get_sync_manifest,
             get_sync_bundle,
             send_clipboard_image,
             toggle_reaction,
             search_messages,
             read_image_data_url,
+            read_video_data_url,
             get_file_source_meta,
             read_source_chunk,
+            get_partial_file_size,
             begin_incoming_file,
             append_incoming_file_chunk,
             finish_incoming_file,
             get_local_update_offer,
             save_settings,
+            set_overlay_visible,
+            update_overlay_state,
+            quit_app,
             get_network_diagnostics,
             check_for_updates,
             download_and_install_github_update,
@@ -1258,25 +1471,92 @@ pub fn run() {
             reveal_in_folder,
             open_file_default,
         ])
-        .on_window_event(move |_window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let st = state_for_exit.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Some(sig) = st.signaling.read().await.clone() {
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(500),
-                            sig.publish(None, "leave".to_string(), serde_json::json!({})),
-                        )
-                        .await;
-                        sig.stop();
-                    }
-                });
+                let close_to_tray = st.storage.get_settings().map(|s| s.close_to_tray).unwrap_or(true);
+                if close_to_tray && !st.quitting.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(sig) = st.signaling.read().await.clone() {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                sig.publish(None, "leave".to_string(), serde_json::json!({})),
+                            )
+                            .await;
+                            sig.stop();
+                        }
+                    });
+                }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_title(&format!("MyDiscord v{APP_VERSION}"));
             }
+
+            // Start Windows global hotkey listener (Mute / Deafen / Push-to-Talk over games)
+            hotkeys::spawn_global_hotkeys(app.handle().clone(), hotkey_config.clone());
+
+            // Setup system tray icon & menu
+            let open_i = MenuItemBuilder::with_id("open", "Открыть MyDiscord").build(app)?;
+            let mute_i = MenuItemBuilder::with_id("toggle_mute", "Вкл / Выкл микрофон").build(app)?;
+            let leave_i = MenuItemBuilder::with_id("leave_voice", "Выйти из голоса").build(app)?;
+            let quit_i = MenuItemBuilder::with_id("quit", "Закрыть полностью").build(app)?;
+            let menu = MenuBuilder::new(app)
+                .items(&[&open_i, &mute_i, &leave_i])
+                .separator()
+                .item(&quit_i)
+                .build()?;
+
+            let tray_st = state_for_tray.clone();
+            let mut builder = TrayIconBuilder::new()
+                .tooltip("MyDiscord")
+                .menu(&menu)
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "open" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "toggle_mute" => {
+                        let _ = app.emit("tray-action", serde_json::json!({ "action": "toggle_mute" }));
+                    }
+                    "leave_voice" => {
+                        let _ = app.emit("tray-action", serde_json::json!({ "action": "leave_voice" }));
+                    }
+                    "quit" => {
+                        tray_st.quitting.store(true, Ordering::Relaxed);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                builder = builder.icon(icon);
+            }
+            let _ = builder.build(app)?;
+
             Ok(())
         })
         .run(tauri::generate_context!())

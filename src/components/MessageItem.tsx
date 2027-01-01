@@ -1,12 +1,17 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  Check,
+  CheckCheck,
   CornerUpLeft,
   Download,
   ExternalLink,
   File as FileIcon,
   FolderOpen,
+  Pencil,
+  Pin,
   SmilePlus,
+  Trash2,
 } from "lucide-react";
 import {
   formatFileSize,
@@ -29,6 +34,9 @@ interface MessageItemProps {
   onJumpToMessage: (id: string) => void;
   onToggleReaction: (messageId: string, emoji: string, remove: boolean) => void;
   onDownloadAttachment: (att: AttachmentInfo) => void;
+  onEditMessage?: (messageId: string, content: string) => void;
+  onDeleteMessage?: (messageId: string) => void;
+  onTogglePin?: (messageId: string, pinned: boolean) => void;
 }
 
 function renderHighlighted(text: string, query?: string) {
@@ -57,15 +65,21 @@ function AttachmentView({
   onDownload: (att: AttachmentInfo) => void;
 }) {
   const [imgUrl, setImgUrl] = useState<string | null>(null);
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const isVideo = att.mimeType.startsWith("video/") || /\.(mp4|webm|mov)$/i.test(att.fileName);
 
   useEffect(() => {
     if (att.isImage && att.localPath) {
       invoke<string | null>("read_image_data_url", { attachmentId: att.id })
         .then((url) => setImgUrl(url))
         .catch(() => {});
+    } else if (isVideo && att.localPath && att.fileSize <= 40 * 1024 * 1024) {
+      invoke<string | null>("read_video_data_url", { attachmentId: att.id })
+        .then((url) => setVideoUrl(url))
+        .catch(() => {});
     }
-  }, [att.id, att.isImage, att.localPath]);
+  }, [att.id, att.isImage, att.localPath, att.fileSize, isVideo]);
 
   const openFile = () => {
     if (att.localPath) {
@@ -107,6 +121,26 @@ function AttachmentView({
           </div>
         )}
       </>
+    );
+  }
+
+  if (isVideo && videoUrl) {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 4, maxWidth: 420 }}>
+        <video
+          src={videoUrl}
+          controls
+          preload="metadata"
+          style={{ width: "100%", maxHeight: 300, borderRadius: 10, background: "#000" }}
+        />
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "var(--text-muted)" }}>
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{att.fileName}</span>
+          <span>({formatFileSize(att.fileSize)})</span>
+          <button className="icon-btn" style={{ width: 22, height: 22 }} onClick={revealFile} title="В папке">
+            <FolderOpen size={12} />
+          </button>
+        </div>
+      </div>
     );
   }
 
@@ -184,8 +218,14 @@ export function MessageItem({
   onJumpToMessage,
   onToggleReaction,
   onDownloadAttachment,
+  onEditMessage,
+  onDeleteMessage,
+  onTogglePin,
 }: MessageItemProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draftText, setDraftText] = useState(message.content);
+  const isMine = message.authorId === localPeerId;
 
   // Aggregate active reactions by emoji
   const activeReactions = new Map<string, { emoji: string; count: number; mine: boolean; users: string[] }>();
@@ -214,38 +254,70 @@ export function MessageItem({
       }`}
       onMouseLeave={() => setPickerOpen(false)}
     >
-      <div className={`msg-hover-actions ${pickerOpen ? "force-show" : ""}`}>
-        <button
-          className="msg-action-btn"
-          title="Поставить реакцию"
-          onClick={() => setPickerOpen((v) => !v)}
-        >
-          <SmilePlus size={15} />
-        </button>
-        <button className="msg-action-btn" title="Ответить" onClick={() => onReply(message)}>
-          <CornerUpLeft size={15} />
-        </button>
+      {!message.deleted && (
+        <div className={`msg-hover-actions ${pickerOpen ? "force-show" : ""}`}>
+          <button
+            className="msg-action-btn"
+            title="Поставить реакцию"
+            onClick={() => setPickerOpen((v) => !v)}
+          >
+            <SmilePlus size={15} />
+          </button>
+          <button className="msg-action-btn" title="Ответить" onClick={() => onReply(message)}>
+            <CornerUpLeft size={15} />
+          </button>
+          {onTogglePin && (
+            <button
+              className="msg-action-btn"
+              title={message.pinned ? "Открепить" : "Закрепить"}
+              onClick={() => onTogglePin(message.id, !message.pinned)}
+            >
+              <Pin size={14} color={message.pinned ? "#f0b232" : undefined} />
+            </button>
+          )}
+          {isMine && onEditMessage && (
+            <button
+              className="msg-action-btn"
+              title="Редактировать"
+              onClick={() => {
+                setDraftText(message.content);
+                setEditing(true);
+              }}
+            >
+              <Pencil size={14} />
+            </button>
+          )}
+          {isMine && onDeleteMessage && (
+            <button
+              className="msg-action-btn"
+              title="Удалить"
+              onClick={() => onDeleteMessage(message.id)}
+            >
+              <Trash2 size={14} color="#f27a7d" />
+            </button>
+          )}
 
-        {pickerOpen && (
-          <div className="emoji-popover">
-            {QUICK_EMOJIS.map((em) => {
-              const mine = activeReactions.get(em)?.mine ?? false;
-              return (
-                <button
-                  key={em}
-                  className="emoji-choice"
-                  onClick={() => {
-                    onToggleReaction(message.id, em, mine);
-                    setPickerOpen(false);
-                  }}
-                >
-                  {em}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
+          {pickerOpen && (
+            <div className="emoji-popover">
+              {QUICK_EMOJIS.map((em) => {
+                const mine = activeReactions.get(em)?.mine ?? false;
+                return (
+                  <button
+                    key={em}
+                    className="emoji-choice"
+                    onClick={() => {
+                      onToggleReaction(message.id, em, mine);
+                      setPickerOpen(false);
+                    }}
+                  >
+                    {em}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="msg-avatar-col">
         {!grouped || replyTarget ? (
@@ -272,14 +344,77 @@ export function MessageItem({
               {message.authorName}
             </span>
             <span className="msg-time">{formatTime(message.createdAt)}</span>
+            {message.pinned && !message.deleted && (
+              <span title="Закреплено" style={{ color: "#f0b232", display: "inline-flex", alignItems: "center" }}>
+                <Pin size={11} />
+              </span>
+            )}
+            {isMine && !message.deleted && (
+              <span
+                title={message.delivered ? "Доставлено" : "Отправлено"}
+                style={{ color: message.delivered ? "var(--green)" : "var(--text-muted)", display: "inline-flex", alignItems: "center" }}
+              >
+                {message.delivered ? <CheckCheck size={13} /> : <Check size={13} />}
+              </span>
+            )}
           </div>
         )}
 
-        {message.content && (
-          <div className="msg-text">{renderHighlighted(message.content, highlightQuery)}</div>
+        {message.deleted ? (
+          <div className="msg-text" style={{ color: "var(--text-muted)", fontStyle: "italic" }}>
+            Сообщение удалено
+          </div>
+        ) : editing ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+            <input
+              className="input"
+              value={draftText}
+              autoFocus
+              onChange={(e) => setDraftText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  const next = draftText.trim();
+                  if (next) onEditMessage?.(message.id, next);
+                  setEditing(false);
+                } else if (e.key === "Escape") {
+                  setEditing(false);
+                }
+              }}
+            />
+            <div style={{ display: "flex", gap: 6, fontSize: 11.5 }}>
+              <button
+                className="btn btn-primary"
+                style={{ padding: "3px 10px", fontSize: 12 }}
+                onClick={() => {
+                  const next = draftText.trim();
+                  if (next) onEditMessage?.(message.id, next);
+                  setEditing(false);
+                }}
+              >
+                Сохранить
+              </button>
+              <button
+                className="btn btn-secondary"
+                style={{ padding: "3px 10px", fontSize: 12 }}
+                onClick={() => setEditing(false)}
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        ) : (
+          message.content && (
+            <div className="msg-text">
+              {renderHighlighted(message.content, highlightQuery)}
+              {message.editedAt && (
+                <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: 6 }}>(изм.)</span>
+              )}
+            </div>
+          )
         )}
 
-        {message.attachments.length > 0 && (
+        {!message.deleted && message.attachments.length > 0 && (
           <div className="attachments-col">
             {message.attachments.map((att) => (
               <AttachmentView

@@ -1,9 +1,16 @@
-import { RnnoiseWorkletNode, loadRnnoise } from "@sapphi-red/web-noise-suppressor";
+import {
+  GtcrnWorkletNode,
+  RnnoiseWorkletNode,
+  loadGtcrn,
+  loadRnnoise,
+} from "@sapphi-red/web-noise-suppressor";
 import rnnoiseWorkletUrl from "@sapphi-red/web-noise-suppressor/rnnoiseWorklet.js?url";
 import rnnoiseWasmUrl from "@sapphi-red/web-noise-suppressor/rnnoise.wasm?url";
 import rnnoiseSimdWasmUrl from "@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?url";
+import gtcrnWorkletUrl from "@sapphi-red/web-noise-suppressor/gtcrnWorklet.js?url";
+import gtcrnWasmUrl from "@sapphi-red/web-noise-suppressor/gtcrn.wasm?url";
 
-export type NoiseSuppressionMode = "rnnoise" | "browser" | "off";
+export type NoiseSuppressionMode = "rnnoise" | "gtcrn" | "browser" | "off";
 
 export interface VoicePipelineOptions {
   noiseSuppressionMode: NoiseSuppressionMode;
@@ -116,6 +123,7 @@ registerProcessor("mydiscord-smooth-gate", SmoothGateProcessor);
 `;
 
 let rnnoiseWasmPromise: Promise<ArrayBuffer> | null = null;
+let gtcrnWasmPromise: Promise<ArrayBuffer> | null = null;
 
 async function getRnnoiseWasm(): Promise<ArrayBuffer> {
   if (!rnnoiseWasmPromise) {
@@ -130,11 +138,33 @@ async function getRnnoiseWasm(): Promise<ArrayBuffer> {
   return rnnoiseWasmPromise;
 }
 
+async function getGtcrnWasm(): Promise<ArrayBuffer> {
+  if (!gtcrnWasmPromise) {
+    gtcrnWasmPromise = loadGtcrn({ url: gtcrnWasmUrl }).catch((err) => {
+      gtcrnWasmPromise = null;
+      throw err;
+    });
+  }
+  return gtcrnWasmPromise;
+}
+
+function normalizeMicLabel(label: string): string {
+  return label
+    .trim()
+    .replace(/^(по умолчанию|default|связь|communications)\s*-\s*/i, "")
+    .toLowerCase();
+}
+
 export function resolveNoiseMode(
   noiseSuppressionMode?: string,
   legacyNoiseSuppression = true
 ): NoiseSuppressionMode {
-  if (noiseSuppressionMode === "rnnoise" || noiseSuppressionMode === "browser" || noiseSuppressionMode === "off") {
+  if (
+    noiseSuppressionMode === "rnnoise" ||
+    noiseSuppressionMode === "gtcrn" ||
+    noiseSuppressionMode === "browser" ||
+    noiseSuppressionMode === "off"
+  ) {
     return noiseSuppressionMode;
   }
   return legacyNoiseSuppression ? "rnnoise" : "off";
@@ -180,43 +210,65 @@ export async function openMicStream(
   mode: NoiseSuppressionMode,
   base: {
     micDeviceId?: string;
+    micDeviceLabel?: string;
     echoCancellation: boolean;
     autoGainControl: boolean;
   },
   onLog?: (msg: string) => void
 ): Promise<OpenMicResult> {
-  if (base.micDeviceId) {
-    // Attempt 1: exact deviceId + audio processing flags (no sampleRate/channelCount traps)
+  const tryOpenExact = async (deviceId: string): Promise<OpenMicResult> => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: audioConstraintsForMode(mode, base, true),
+        audio: audioConstraintsForMode(mode, { ...base, micDeviceId: deviceId }, true),
         video: false,
       });
       const track = stream.getAudioTracks()[0];
       return {
         stream,
         actualLabel: track?.label || "Выбранный микрофон",
-        actualDeviceId: track?.getSettings?.().deviceId || base.micDeviceId,
+        actualDeviceId: track?.getSettings?.().deviceId || deviceId,
         fellBack: false,
       };
     } catch (e1) {
-      onLog?.(`Не удалось открыть микрофон с фильтрами (${String(e1)}), пробуем напрямую...`);
-    }
-
-    // Attempt 2: exact deviceId ONLY (some USB PnP drivers reject EC/AGC constraints)
-    try {
+      onLog?.(`Микрофон с фильтрами не открылся (${String(e1)}), пробуем напрямую...`);
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { deviceId: { exact: base.micDeviceId } },
+        audio: { deviceId: { exact: deviceId } },
         video: false,
       });
       const track = stream.getAudioTracks()[0];
       return {
         stream,
         actualLabel: track?.label || "Выбранный микрофон",
-        actualDeviceId: track?.getSettings?.().deviceId || base.micDeviceId,
+        actualDeviceId: track?.getSettings?.().deviceId || deviceId,
         fellBack: false,
       };
+    }
+  };
+
+  if (base.micDeviceId) {
+    try {
+      return await tryOpenExact(base.micDeviceId);
     } catch (e2) {
+      // Device ID may have changed after USB replug or Windows update — match by saved label!
+      if (base.micDeviceLabel && navigator.mediaDevices?.enumerateDevices) {
+        try {
+          const targetNorm = normalizeMicLabel(base.micDeviceLabel);
+          const list = await navigator.mediaDevices.enumerateDevices();
+          const match = list.find(
+            (d) =>
+              d.kind === "audioinput" &&
+              d.deviceId &&
+              d.deviceId !== "default" &&
+              d.deviceId !== "communications" &&
+              normalizeMicLabel(d.label) === targetNorm
+          );
+          if (match) {
+            onLog?.(`Найден микрофон по имени: ${match.label}`);
+            return await tryOpenExact(match.deviceId);
+          }
+        } catch {}
+      }
+
       onLog?.(`Выбранный микрофон недоступен (${String(e2)}), переключаемся на микрофон по умолчанию`);
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraintsForMode(mode, { ...base, micDeviceId: "" }, false),
@@ -277,18 +329,32 @@ export async function createVoicePipeline(
 
   let tail: AudioNode = lowpass;
   let activeMode: NoiseSuppressionMode = opts.noiseSuppressionMode;
-  let rnnoiseNode: RnnoiseWorkletNode | null = null;
+  let aiNode: RnnoiseWorkletNode | GtcrnWorkletNode | null = null;
 
-  if (opts.noiseSuppressionMode === "rnnoise") {
+  if (opts.noiseSuppressionMode === "gtcrn") {
+    try {
+      const wasmBinary = await getGtcrnWasm();
+      await ctx.audioWorklet.addModule(gtcrnWorkletUrl);
+      aiNode = new GtcrnWorkletNode(ctx, { maxChannels: 1, wasmBinary });
+      tail.connect(aiNode);
+      tail = aiNode;
+      opts.onLog?.("ИИ-шумодав GTCRN (WASM) включён");
+    } catch (e) {
+      opts.onLog?.(`GTCRN не запустился (${String(e)}), пробуем RNNoise...`);
+      activeMode = "rnnoise";
+    }
+  }
+
+  if (activeMode === "rnnoise") {
     try {
       if (ctx.sampleRate !== 48000) {
         throw new Error(`sampleRate=${ctx.sampleRate} (RNNoise requires 48000)`);
       }
       const wasmBinary = await getRnnoiseWasm();
       await ctx.audioWorklet.addModule(rnnoiseWorkletUrl);
-      rnnoiseNode = new RnnoiseWorkletNode(ctx, { maxChannels: 1, wasmBinary });
-      tail.connect(rnnoiseNode);
-      tail = rnnoiseNode;
+      aiNode = new RnnoiseWorkletNode(ctx, { maxChannels: 1, wasmBinary });
+      tail.connect(aiNode);
+      tail = aiNode;
       opts.onLog?.("ИИ-шумодав RNNoise (WASM SIMD, 48 кГц) включён");
     } catch (e) {
       activeMode = "browser";
@@ -388,13 +454,13 @@ export async function createVoicePipeline(
     },
     destroy: () => {
       try {
-        rnnoiseNode?.destroy();
+        aiNode?.destroy();
       } catch {}
       try {
         src.disconnect();
         highpass.disconnect();
         lowpass.disconnect();
-        rnnoiseNode?.disconnect();
+        aiNode?.disconnect();
         gainNode.disconnect();
         gateNode?.disconnect();
         limiter.disconnect();

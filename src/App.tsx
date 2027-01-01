@@ -12,6 +12,8 @@ import {
   Hash,
   Headphones,
   HeadphoneOff,
+  Image as ImageIcon,
+  Layers,
   Mic,
   MicOff,
   Monitor,
@@ -19,6 +21,7 @@ import {
   Paperclip,
   Phone,
   PhoneOff,
+  Pin,
   Plus,
   Radio,
   RefreshCw,
@@ -32,6 +35,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  AVATAR_COLORS,
   connectionLabel,
   formatTime,
   type AppSettings,
@@ -54,6 +58,7 @@ import { ScreenStage, type StreamSourceItem } from "./components/ScreenStage";
 import { MessageItem } from "./components/MessageItem";
 import { NetworkMonitorModal } from "./components/NetworkMonitorModal";
 import { AddRoomModal } from "./components/AddRoomModal";
+import { MediaGalleryModal } from "./components/MediaGalleryModal";
 
 function roomAvatarColor(roomId: string): string {
   const palette = ["#5865F2", "#3BA55C", "#9B59B6", "#E67E22", "#1ABC9C", "#EB459E", "#3498DB", "#F47B67"];
@@ -114,9 +119,13 @@ export default function App() {
   // Modals / Popovers
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
+  const [galleryOpen, setGalleryOpen] = useState(false);
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
   const [addRoomOpen, setAddRoomOpen] = useState(false);
   const [roomCtxMenu, setRoomCtxMenu] = useState<{ room: RoomConfig; x: number; y: number } | null>(null);
+  const [unreadByRoom, setUnreadByRoom] = useState<Record<string, number>>({});
+  const [typingPeers, setTypingPeers] = useState<Record<string, { name: string; until: number }>>({});
+  const lastTypingSentRef = useRef<number>(0);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [joinOtherCode, setJoinOtherCode] = useState("");
   const [volumePopover, setVolumePopover] = useState<{ peer: PeerStatus; x: number; y: number } | null>(null);
@@ -151,6 +160,7 @@ export default function App() {
   const defaultSettings: AppSettings = useMemo(
     () => ({
       micDeviceId: "",
+      micDeviceLabel: "",
       speakerDeviceId: "",
       noiseSuppression: true,
       noiseSuppressionMode: "rnnoise",
@@ -158,6 +168,9 @@ export default function App() {
       autoGainControl: true,
       inputMode: "vad",
       pttKey: "KeyV",
+      globalPttEnabled: true,
+      globalMuteKey: "F9",
+      globalDeafenKey: "F10",
       vadThreshold: 0.06,
       micGain: 1.0,
       peerVolumes: {},
@@ -165,9 +178,11 @@ export default function App() {
       screenFps: 30,
       screenShareAudio: true,
       showStreamStats: false,
+      streamVolume: 0.8,
       networkMode: "auto",
       enableLanDiscovery: true,
       customRelayUrl: "",
+      backupRelayUrls: ["https://ntfy.envs.net"],
       stunServers: [
         "stun:stun.l.google.com:19302",
         "stun:stun1.l.google.com:19302",
@@ -185,6 +200,8 @@ export default function App() {
       notifyPeerJoin: true,
       compactMode: false,
       soundEffects: true,
+      closeToTray: true,
+      showOverlay: false,
     }),
     []
   );
@@ -199,12 +216,81 @@ export default function App() {
         return [...prev, msg].sort((a, b) => a.createdAt - b.createdAt);
       });
       if (document.hidden && settingsRef.current?.notifyMessages) {
-        pushToast(`${msg.authorName}: ${msg.content || "Файл"}`, "info");
+        const preview = msg.content || "Файл";
+        pushToast(`${msg.authorName}: ${preview}`, "info");
+        setUnreadByRoom((prev) => ({ ...prev, [msg.roomId]: (prev[msg.roomId] || 0) + 1 }));
+        if (typeof Notification !== "undefined") {
+          if (Notification.permission === "granted") {
+            new Notification(msg.authorName, { body: preview });
+          } else if (Notification.permission === "default") {
+            Notification.requestPermission().catch(() => {});
+          }
+        }
       }
       if (settingsRef.current?.soundEffects) playBeep(460, 0.06);
     },
     [pushToast]
   );
+
+  const handleMessageEdited = useCallback((messageId: string, content: string, editedAt: number) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, content, editedAt } : m))
+    );
+  }, []);
+
+  const handleMessageDeleted = useCallback((messageId: string) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, content: "", deleted: true, pinned: false } : m))
+    );
+  }, []);
+
+  const handleMessagePinned = useCallback((messageId: string, pinned: boolean) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, pinned } : m))
+    );
+  }, []);
+
+  const handleMessageDelivered = useCallback((messageId: string) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, delivered: true } : m))
+    );
+  }, []);
+
+  const handleTyping = useCallback((peerId: string, name: string) => {
+    setTypingPeers((prev) => ({ ...prev, [peerId]: { name, until: Date.now() + 3800 } }));
+  }, []);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setTypingPeers((prev) => {
+        const next: Record<string, { name: string; until: number }> = {};
+        let changed = false;
+        for (const [pid, info] of Object.entries(prev)) {
+          if (info.until > now) next[pid] = info;
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Clear unread count for active room when window regains focus
+  useEffect(() => {
+    const onFocus = () => {
+      if (room?.roomId) {
+        setUnreadByRoom((prev) => {
+          if (!prev[room.roomId]) return prev;
+          const next = { ...prev };
+          delete next[room.roomId];
+          return next;
+        });
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [room?.roomId]);
 
   const handleIncomingReaction = useCallback((r: ReactionInfo) => {
     setMessages((prev) =>
@@ -241,6 +327,11 @@ export default function App() {
     initialPeers,
     onChatMessage: handleIncomingChat,
     onReaction: handleIncomingReaction,
+    onMessageEdited: handleMessageEdited,
+    onMessageDeleted: handleMessageDeleted,
+    onMessagePinned: handleMessagePinned,
+    onMessageDelivered: handleMessageDelivered,
+    onTyping: handleTyping,
     onFileProgress: handleFileProgress,
     onUpdateProgress: handleUpdateProgress,
     onPeerUpdateOffer: handlePeerUpdateOffer,
@@ -462,6 +553,11 @@ export default function App() {
       setMessages(res.messages);
       setSearchQuery("");
       setReplyTo(null);
+      setUnreadByRoom((prev) => {
+        const next = { ...prev };
+        delete next[targetRoomId];
+        return next;
+      });
       pushToast(`Комната: «${res.room.roomName}»`, "info");
     } catch (e) {
       pushToast(`Не удалось переключить комнату: ${String(e)}`, "error");
@@ -550,6 +646,36 @@ export default function App() {
         reader.readAsDataURL(file);
         return;
       }
+    }
+  };
+
+  const handleEditMessage = async (messageId: string, content: string) => {
+    try {
+      const editedAt = await invoke<number>("edit_message", { messageId, content });
+      handleMessageEdited(messageId, content, editedAt);
+      rtc.broadcastEditMessage(messageId, content, editedAt);
+    } catch (e) {
+      pushToast(String(e), "error");
+    }
+  };
+
+  const handleDeleteMessage = async (messageId: string) => {
+    try {
+      await invoke("delete_message", { messageId });
+      handleMessageDeleted(messageId);
+      rtc.broadcastDeleteMessage(messageId);
+    } catch (e) {
+      pushToast(String(e), "error");
+    }
+  };
+
+  const handleTogglePin = async (messageId: string, pinned: boolean) => {
+    try {
+      await invoke("pin_message", { messageId, pinned });
+      handleMessagePinned(messageId, pinned);
+      rtc.broadcastPinMessage(messageId, pinned);
+    } catch (e) {
+      pushToast(String(e), "error");
     }
   };
 
@@ -743,13 +869,15 @@ export default function App() {
       <nav className="rooms-rail" aria-label="Комнаты">
         {rooms.map((r) => {
           const isActive = r.roomId === room?.roomId;
+          const rColor = r.color || roomAvatarColor(r.roomId);
+          const unread = unreadByRoom[r.roomId] || 0;
           return (
             <div key={r.roomId} className={`room-rail-wrap ${isActive ? "active" : ""}`}>
               <span className="room-rail-pill" />
               <button
                 className="room-rail-btn"
-                style={{ background: isActive ? roomAvatarColor(r.roomId) : undefined }}
-                title={`${r.roomName} (ПКМ — меню)`}
+                style={{ background: isActive ? rColor : undefined }}
+                title={`${r.roomName} (ПКМ — меню и цвет)`}
                 onClick={() => handleSwitchRoom(r.roomId)}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -757,7 +885,7 @@ export default function App() {
                   setRoomCtxMenu({ room: r, x: e.clientX, y: e.clientY });
                 }}
                 onMouseEnter={(e) => {
-                  if (!isActive) e.currentTarget.style.background = roomAvatarColor(r.roomId);
+                  if (!isActive) e.currentTarget.style.background = rColor;
                 }}
                 onMouseLeave={(e) => {
                   if (!isActive) e.currentTarget.style.background = "";
@@ -765,6 +893,30 @@ export default function App() {
               >
                 {roomInitials(r.roomName)}
               </button>
+              {unread > 0 && (
+                <span
+                  style={{
+                    position: "absolute",
+                    right: 8,
+                    bottom: 0,
+                    minWidth: 18,
+                    height: 18,
+                    borderRadius: 99,
+                    background: "var(--red)",
+                    color: "#fff",
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    padding: "0 4px",
+                    border: "2px solid var(--bg-tertiary)",
+                    pointerEvents: "none",
+                  }}
+                >
+                  {unread > 99 ? "99+" : unread}
+                </span>
+              )}
             </div>
           );
         })}
@@ -996,6 +1148,21 @@ export default function App() {
                         {c.label}
                       </span>
                       {p.rttMs !== null && <span>{p.rttMs} мс</span>}
+                      {p.appVersion && (
+                        <span
+                          title={
+                            p.appVersion !== appVersion
+                              ? `Версия отличается от вашей (v${appVersion})`
+                              : undefined
+                          }
+                          style={{
+                            fontSize: 10.5,
+                            color: p.appVersion !== appVersion ? "#f0b232" : "var(--text-muted)",
+                          }}
+                        >
+                          v{p.appVersion}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1045,13 +1212,51 @@ export default function App() {
         {rtc.inVoice && (
           <div className="voice-status-bar">
             <div className="voice-status-top">
-              <span className="voice-status-label">
-                <span style={{ width: 8, height: 8, borderRadius: "50%", background: "var(--green)" }} />
-                В голосе {settings.inputMode === "ptt" ? `(${settings.pttKey})` : ""}
+              <span className="voice-status-label" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <span
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: "50%",
+                    background:
+                      rtc.voiceQuality.rttMs === null
+                        ? "var(--green)"
+                        : rtc.voiceQuality.rttMs > 180 || rtc.voiceQuality.lossPct > 5
+                        ? "var(--red)"
+                        : rtc.voiceQuality.rttMs > 90 || rtc.voiceQuality.lossPct > 1
+                        ? "var(--yellow)"
+                        : "var(--green)",
+                  }}
+                />
+                <span>
+                  {rtc.voiceQuality.rttMs !== null
+                    ? `${rtc.voiceQuality.rttMs} мс${rtc.voiceQuality.lossPct > 0 ? ` · -${rtc.voiceQuality.lossPct}%` : ""}`
+                    : "В голосе"}
+                </span>
               </span>
-              <button className="icon-btn danger" style={{ width: 26, height: 26 }} onClick={rtc.leaveVoice} title="Отключиться">
-                <PhoneOff size={14} />
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+                <button
+                  className="icon-btn"
+                  style={{
+                    width: 24,
+                    height: 24,
+                    color: settings.showOverlay ? "var(--green)" : undefined,
+                  }}
+                  title="Оверлей говорящих поверх игр"
+                  onClick={async () => {
+                    const nextVis = !settings.showOverlay;
+                    const next = { ...settings, showOverlay: nextVis };
+                    setSettings(next);
+                    invoke("save_settings", { settings: next }).catch(() => {});
+                    invoke("set_overlay_visible", { visible: nextVis }).catch(() => {});
+                  }}
+                >
+                  <Layers size={13} />
+                </button>
+                <button className="icon-btn danger" style={{ width: 26, height: 26 }} onClick={rtc.leaveVoice} title="Отключиться">
+                  <PhoneOff size={14} />
+                </button>
+              </div>
             </div>
             <div className="voice-controls-row">
               <button
@@ -1132,6 +1337,15 @@ export default function App() {
           <div className="topbar-right" style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <button
               className="btn btn-secondary"
+              style={{ padding: "5px 10px", fontSize: 12, display: "flex", alignItems: "center", gap: 5, whiteSpace: "nowrap" }}
+              onClick={() => setGalleryOpen(true)}
+              title="Все фото, видео и файлы этой комнаты"
+            >
+              <ImageIcon size={13} />
+              Медиа
+            </button>
+            <button
+              className="btn btn-secondary"
               style={{
                 padding: "5px 10px",
                 fontSize: 12,
@@ -1175,6 +1389,33 @@ export default function App() {
             </div>
           </div>
         </header>
+
+        {/* Pinned message strip */}
+        {(() => {
+          const pinned = [...messages].reverse().find((m) => m.pinned && !m.deleted);
+          if (!pinned) return null;
+          return (
+            <div
+              onClick={() => handleJumpToMessage(pinned.id)}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                padding: "6px 16px",
+                background: "rgba(240, 178, 50, 0.08)",
+                borderBottom: "1px solid var(--border)",
+                cursor: "pointer",
+                fontSize: 12.5,
+              }}
+            >
+              <Pin size={13} color="#f0b232" />
+              <strong style={{ color: pinned.authorColor }}>{pinned.authorName}:</strong>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text-subtle)", flex: 1 }}>
+                {pinned.content || "Вложение"}
+              </span>
+            </div>
+          );
+        })()}
 
         {/* Pending approval requests banner */}
         {pendingRequests.map((req) => (
@@ -1270,6 +1511,12 @@ export default function App() {
             streams={streamSources}
             activeId={activeStageId}
             showStats={settings.showStreamStats}
+            initialVolume={settings.streamVolume ?? 0.8}
+            onVolumeChange={(v) => {
+              const next = { ...settings, streamVolume: v };
+              setSettings(next);
+              invoke("save_settings", { settings: next }).catch(() => {});
+            }}
             onSelect={setActiveStageId}
             onClose={() => setStageVisible(false)}
           />
@@ -1344,12 +1591,22 @@ export default function App() {
                   onJumpToMessage={handleJumpToMessage}
                   onToggleReaction={handleToggleReaction}
                   onDownloadAttachment={handleDownloadAttachment}
+                  onEditMessage={handleEditMessage}
+                  onDeleteMessage={handleDeleteMessage}
+                  onTogglePin={handleTogglePin}
                 />
               );
             })
           )}
           <div ref={messagesEndRef} />
         </div>
+
+        {/* Typing indicator */}
+        {Object.keys(typingPeers).length > 0 && (
+          <div style={{ padding: "0 20px 2px", fontSize: 11.5, color: "var(--text-muted)", fontStyle: "italic" }}>
+            {Object.values(typingPeers).map((t) => t.name).join(", ")} печатает...
+          </div>
+        )}
 
         {/* Composer */}
         <div className="composer-wrap">
@@ -1394,7 +1651,14 @@ export default function App() {
               rows={1}
               placeholder="Написать сообщение... (Enter — отправить, Ctrl+V — скриншот)"
               value={composerText}
-              onChange={(e) => setComposerText(e.target.value)}
+              onChange={(e) => {
+                setComposerText(e.target.value);
+                const now = Date.now();
+                if (now - lastTypingSentRef.current > 2000 && e.target.value.trim()) {
+                  lastTypingSentRef.current = now;
+                  rtc.broadcastTyping();
+                }
+              }}
               onPaste={handlePaste}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
@@ -1596,6 +1860,33 @@ export default function App() {
           <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", padding: "4px 10px 6px", textTransform: "uppercase" }}>
             {roomCtxMenu.room.roomName}
           </div>
+          <div style={{ padding: "4px 10px 6px", display: "flex", gap: 4, flexWrap: "wrap" }}>
+            {AVATAR_COLORS.slice(0, 8).map((c) => (
+              <button
+                key={c}
+                title="Цвет иконки комнаты"
+                style={{
+                  width: 16,
+                  height: 16,
+                  borderRadius: "50%",
+                  background: c,
+                  border: (roomCtxMenu.room.color || "") === c ? "2px solid #fff" : "1px solid rgba(255,255,255,0.2)",
+                }}
+                onClick={async () => {
+                  const target = roomCtxMenu.room;
+                  const updated = await invoke<RoomConfig[]>("set_room_color", {
+                    roomId: target.roomId,
+                    color: c,
+                  });
+                  setRooms(updated);
+                  if (target.roomId === room?.roomId) {
+                    setRoom((prev) => (prev ? { ...prev, color: c } : prev));
+                  }
+                  setRoomCtxMenu(null);
+                }}
+              />
+            ))}
+          </div>
           <button
             className="room-ctx-item"
             onClick={async () => {
@@ -1617,6 +1908,17 @@ export default function App() {
             <Trash2 size={14} /> Выйти из комнаты
           </button>
         </div>
+      )}
+
+      {/* Media & files gallery */}
+      {galleryOpen && (
+        <MediaGalleryModal
+          messages={messages}
+          downloadProgress={fileProgress}
+          onDownload={(att) => handleDownloadAttachment(att)}
+          onJumpToMessage={handleJumpToMessage}
+          onClose={() => setGalleryOpen(false)}
+        />
       )}
 
       {/* Add / join room modal (+ button on left rail) */}

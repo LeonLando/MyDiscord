@@ -87,6 +87,9 @@ export function SettingsModal({
   const [name, setName] = useState(profile.name);
   const [color, setColor] = useState(profile.color);
   const [stunText, setStunText] = useState(settings.stunServers.join("\n"));
+  const [backupRelayText, setBackupRelayText] = useState(
+    (settings.backupRelayUrls || ["https://ntfy.envs.net"]).join("\n")
+  );
   const [turnUrls, setTurnUrls] = useState(settings.turnServer?.urls || "");
   const [turnUser, setTurnUser] = useState(settings.turnServer?.username || "");
   const [turnPass, setTurnPass] = useState(settings.turnServer?.credential || "");
@@ -102,7 +105,7 @@ export function SettingsModal({
   const [activeMicLabel, setActiveMicLabel] = useState("");
   const [micFellBack, setMicFellBack] = useState(false);
   const [monitorSelf, setMonitorSelf] = useState(false);
-  const [bindingKey, setBindingKey] = useState(false);
+  const [bindingKey, setBindingKey] = useState<"ptt" | "mute" | "deafen" | null>(null);
   const [diag, setDiag] = useState<NetworkDiagnostics | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [seedVersion, setSeedVersion] = useState(appVersion);
@@ -222,8 +225,10 @@ export function SettingsModal({
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      setDraft((d) => ({ ...d, pttKey: e.code }));
-      setBindingKey(false);
+      if (bindingKey === "ptt") setDraft((d) => ({ ...d, pttKey: e.code }));
+      else if (bindingKey === "mute") setDraft((d) => ({ ...d, globalMuteKey: e.code }));
+      else if (bindingKey === "deafen") setDraft((d) => ({ ...d, globalDeafenKey: e.code }));
+      setBindingKey(null);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -253,6 +258,7 @@ export function SettingsModal({
       const requestedMode = resolveNoiseMode(overrideDraft.noiseSuppressionMode, overrideDraft.noiseSuppression);
       const micRes = await openMicStream(requestedMode, {
         micDeviceId: overrideDraft.micDeviceId,
+        micDeviceLabel: overrideDraft.micDeviceLabel,
         echoCancellation: overrideDraft.echoCancellation,
         autoGainControl: overrideDraft.autoGainControl,
       });
@@ -320,9 +326,14 @@ export function SettingsModal({
       .split("\n")
       .map((s) => s.trim())
       .filter(Boolean);
+    const cleanBackups = backupRelayText
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
     const next: AppSettings = {
       ...draft,
       stunServers: cleanStuns,
+      backupRelayUrls: cleanBackups,
       turnServer: turnUrls.trim()
         ? {
             urls: turnUrls.trim(),
@@ -478,7 +489,13 @@ export function SettingsModal({
                     className="select"
                     value={draft.micDeviceId}
                     onChange={(e) => {
-                      const next = { ...draft, micDeviceId: e.target.value };
+                      const id = e.target.value;
+                      const found = mics.find((m) => m.deviceId === id);
+                      const next = {
+                        ...draft,
+                        micDeviceId: id,
+                        micDeviceLabel: found?.label || "",
+                      };
                       setDraft(next);
                       if (testingMic) startMicTest(next);
                     }}
@@ -590,7 +607,7 @@ export function SettingsModal({
                   </div>
                   {testingMic && (
                     <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                      Активный шумодав: {activeNoiseMode === "rnnoise" ? "ИИ RNNoise (48 кГц)" : activeNoiseMode === "browser" ? "Стандартный (WebRTC)" : "Выключен"} · гейт закрывает паузы плавно (без шорохов)
+                      Активный шумодав: {activeNoiseMode === "gtcrn" ? "ИИ GTCRN" : activeNoiseMode === "rnnoise" ? "ИИ RNNoise (48 кГц)" : activeNoiseMode === "browser" ? "Стандартный (WebRTC)" : "Выключен"} · гейт закрывает паузы плавно (без шорохов)
                     </span>
                   )}
                 </div>
@@ -614,16 +631,52 @@ export function SettingsModal({
                 </div>
 
                 {draft.inputMode === "ptt" && (
-                  <div className="toggle-row">
-                    <div className="toggle-meta">
-                      <strong>Клавиша разговора</strong>
-                      <span>Удерживайте её, чтобы друзья вас слышали</span>
+                  <>
+                    <div className="toggle-row">
+                      <div className="toggle-meta">
+                        <strong>Клавиша разговора</strong>
+                        <span>Удерживайте её, чтобы друзья вас слышали</span>
+                      </div>
+                      <button className="btn btn-secondary" onClick={() => setBindingKey("ptt")}>
+                        {bindingKey === "ptt" ? "Нажмите клавишу..." : draft.pttKey}
+                      </button>
                     </div>
-                    <button className="btn btn-secondary" onClick={() => setBindingKey(true)}>
-                      {bindingKey ? "Нажмите клавишу..." : draft.pttKey}
-                    </button>
-                  </div>
+                    <Toggle
+                      title="Глобальный Push-to-Talk (поверх игр)"
+                      desc="Работает даже когда окно свёрнуто или открыта игра"
+                      checked={draft.globalPttEnabled !== false}
+                      onChange={(v) => setDraft({ ...draft, globalPttEnabled: v })}
+                    />
+                  </>
                 )}
+
+                <div className="toggle-row">
+                  <div className="toggle-meta">
+                    <strong>Глобальная клавиша Mute</strong>
+                    <span>Вкл/выкл микрофон поверх игр (правый клик не нужен)</span>
+                  </div>
+                  <button className="btn btn-secondary" onClick={() => setBindingKey("mute")}>
+                    {bindingKey === "mute" ? "Нажмите..." : draft.globalMuteKey || "Нет"}
+                  </button>
+                </div>
+                <div className="toggle-row">
+                  <div className="toggle-meta">
+                    <strong>Глобальная клавиша Deafen</strong>
+                    <span>Вкл/выкл звук поверх игр</span>
+                  </div>
+                  <button className="btn btn-secondary" onClick={() => setBindingKey("deafen")}>
+                    {bindingKey === "deafen" ? "Нажмите..." : draft.globalDeafenKey || "Нет"}
+                  </button>
+                </div>
+                <Toggle
+                  title="Оверлей говорящих поверх игр"
+                  desc="Полупрозрачная плашка слева сверху с никами тех, кто говорит"
+                  checked={!!draft.showOverlay}
+                  onChange={(v) => {
+                    setDraft({ ...draft, showOverlay: v });
+                    invoke("set_overlay_visible", { visible: v }).catch(() => {});
+                  }}
+                />
 
                 <div className="field">
                   <label>Шумоподавление</label>
@@ -639,12 +692,13 @@ export function SettingsModal({
                       });
                     }}
                   >
-                    <option value="rnnoise">ИИ-шумодав (RNNoise, как в Discord — лучше всего)</option>
+                    <option value="rnnoise">ИИ-шумодав RNNoise (быстрый, как в Discord)</option>
+                    <option value="gtcrn">ИИ-шумодав GTCRN (новинка, лучше режет клавиатуру)</option>
                     <option value="browser">Стандартный (WebRTC)</option>
                     <option value="off">Выключено (для студийных микрофонов)</option>
                   </select>
                   <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    RNNoise убирает шорохи, клавиатуру, кулер и шипение даже во время речи. Для применения в уже открытом звонке переподключитесь к голосу.
+                    ИИ-шумодав убирает шорохи, клавиатуру, кулер и шипение даже во время речи. Для применения в уже открытом звонке переподключитесь к голосу.
                   </span>
                 </div>
                 <Toggle
@@ -822,6 +876,19 @@ export function SettingsModal({
                     value={draft.customRelayUrl}
                     onChange={(e) => setDraft({ ...draft, customRelayUrl: e.target.value })}
                   />
+                </div>
+                <div className="field">
+                  <label>Резервные серверы сигналинга (по одному в строке)</label>
+                  <textarea
+                    className="textarea"
+                    style={{ minHeight: 54 }}
+                    placeholder="https://ntfy.envs.net"
+                    value={backupRelayText}
+                    onChange={(e) => setBackupRelayText(e.target.value)}
+                  />
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    При сбое основного сервера MyDiscord автоматически переключится на запасной.
+                  </span>
                 </div>
 
                 <div className="field">
@@ -1058,6 +1125,12 @@ export function SettingsModal({
                   desc="Сообщать, когда кто-то подключился к комнате"
                   checked={draft.notifyPeerJoin}
                   onChange={(v) => setDraft({ ...draft, notifyPeerJoin: v })}
+                />
+                <Toggle
+                  title="Сворачивать в трей при закрытии"
+                  desc="Крестик прячет окно в трей, чтобы не выкидывало из голоса"
+                  checked={draft.closeToTray !== false}
+                  onChange={(v) => setDraft({ ...draft, closeToTray: v })}
                 />
                 <Toggle
                   title="Звуковые сигналы"

@@ -66,6 +66,7 @@ pub fn decode_invite(code: &str) -> Result<RoomConfig> {
         secret: payload.secret,
         bootstrap_peers: payload.peers,
         custom_relay_url: payload.custom_relay_url,
+        color: None,
         created_at: chrono::Utc::now().timestamp_millis(),
     })
 }
@@ -156,6 +157,8 @@ pub struct SignalingClient {
     pub local_peer_id: String,
     pub room: RoomConfig,
     pub base_url: String,
+    pub backup_urls: Vec<String>,
+    active_url: Arc<RwLock<String>>,
     pub topic: String,
     key: [u8; 32],
     http: reqwest::Client,
@@ -173,6 +176,7 @@ impl SignalingClient {
         local_peer_id: String,
         room: RoomConfig,
         custom_url: &str,
+        backup_urls: Vec<String>,
         storage: Arc<Storage>,
         app: AppHandle,
         recent_logs: Arc<RwLock<Vec<String>>>,
@@ -185,6 +189,13 @@ impl SignalingClient {
                 trimmed.to_string()
             }
         };
+        let mut urls = vec![base_url.clone()];
+        for b in backup_urls {
+            let t = b.trim().trim_end_matches('/').to_string();
+            if !t.is_empty() && t.starts_with("http") && !urls.contains(&t) {
+                urls.push(t);
+            }
+        }
         let topic = derive_room_topic(&room);
         let key = derive_room_key(&room);
 
@@ -197,7 +208,9 @@ impl SignalingClient {
         let client = Arc::new(Self {
             local_peer_id,
             room,
-            base_url,
+            base_url: base_url.clone(),
+            backup_urls: urls,
+            active_url: Arc::new(RwLock::new(base_url)),
             topic,
             key,
             http,
@@ -256,28 +269,36 @@ impl SignalingClient {
 
     async fn listen_loop(self: Arc<Self>) {
         // Use ?since=15s so messages sent during a brief SSE blip are not dropped (deduped by seen_ids)
-        let url = format!("{}/{}/json?since=15s", self.base_url, self.topic);
+        let mut url_idx = 0usize;
+        let mut consecutive_failures = 0u32;
+        let mut backoff_secs = 2u64;
+
+        let first_base = self.backup_urls[0].clone();
         self.log_event(format!(
             "Сигналинг v{APP_VERSION}: подключение к {} (канал {})",
-            self.base_url,
+            first_base,
             &self.topic[..12]
         ))
         .await;
 
-        let mut backoff_secs = 2u64;
         while !self.shutdown.load(Ordering::Relaxed) {
+            let cur_base = self.backup_urls[url_idx % self.backup_urls.len()].clone();
+            *self.active_url.write().await = cur_base.clone();
+            let url = format!("{}/{}/json?since=15s", cur_base, self.topic);
             let req = self.http.get(&url).send().await;
 
             match req {
                 Ok(resp) if resp.status().is_success() => {
                     backoff_secs = 2;
+                    consecutive_failures = 0;
                     self.connected.store(true, Ordering::Relaxed);
                     *self.last_error.write().await = None;
                     let _ = self.app.emit(
                         "signaling-status",
-                        serde_json::json!({ "connected": true, "url": self.base_url }),
+                        serde_json::json!({ "connected": true, "url": cur_base }),
                     );
-                    self.log_event("Сигналинг подключён (E2E AES-256-GCM)").await;
+                    self.log_event(format!("Сигналинг подключён: {cur_base} (E2E AES-256-GCM)"))
+                        .await;
 
                     let mut stream = resp.bytes_stream();
                     let mut buf = String::new();
@@ -310,17 +331,19 @@ impl SignalingClient {
                     self.connected.store(false, Ordering::Relaxed);
                     let _ = self.app.emit(
                         "signaling-status",
-                        serde_json::json!({ "connected": false, "url": self.base_url }),
+                        serde_json::json!({ "connected": false, "url": cur_base }),
                     );
                 }
                 Ok(resp) => {
-                    let msg = format!("Сервер сигналинга вернул HTTP {}", resp.status());
+                    consecutive_failures += 1;
+                    let msg = format!("Сервер сигналинга {cur_base} вернул HTTP {}", resp.status());
                     *self.last_error.write().await = Some(msg.clone());
                     self.connected.store(false, Ordering::Relaxed);
                     self.log_event(msg).await;
                 }
                 Err(e) => {
-                    let msg = format!("Ошибка сигналинга: {e}");
+                    consecutive_failures += 1;
+                    let msg = format!("Ошибка сигналинга ({cur_base}): {e}");
                     *self.last_error.write().await = Some(msg.clone());
                     self.connected.store(false, Ordering::Relaxed);
                     self.log_event(msg).await;
@@ -329,6 +352,15 @@ impl SignalingClient {
 
             if self.shutdown.load(Ordering::Relaxed) {
                 break;
+            }
+            // Auto-failover to backup signaling server after 2 consecutive failures
+            if consecutive_failures >= 2 && self.backup_urls.len() > 1 {
+                url_idx = (url_idx + 1) % self.backup_urls.len();
+                consecutive_failures = 0;
+                let next_base = self.backup_urls[url_idx].clone();
+                self.log_event(format!("Переключение на резервный сигналинг: {next_base}"))
+                    .await;
+                backoff_secs = 1;
             }
             tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
             backoff_secs = (backoff_secs * 2).min(15);
@@ -400,7 +432,8 @@ impl SignalingClient {
             ));
         }
 
-        let url = format!("{}/{}", self.base_url, self.topic);
+        let base = self.active_url.read().await.clone();
+        let url = format!("{}/{}", base, self.topic);
         let resp = self
             .http
             .post(&url)
@@ -436,6 +469,7 @@ mod tests {
             secret: secret.to_string(),
             bootstrap_peers: vec![],
             custom_relay_url: None,
+            color: None,
             created_at: 1700000000000,
         }
     }

@@ -14,14 +14,24 @@ interface ScreenStageProps {
   streams: StreamSourceItem[];
   activeId: string | null;
   showStats: boolean;
+  initialVolume?: number;
+  onVolumeChange?: (volume: number) => void;
   onSelect: (id: string) => void;
   onClose: () => void;
 }
 
-export function ScreenStage({ streams, activeId, showStats, onSelect, onClose }: ScreenStageProps) {
+export function ScreenStage({
+  streams,
+  activeId,
+  showStats,
+  initialVolume = 0.8,
+  onVolumeChange,
+  onSelect,
+  onClose,
+}: ScreenStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [muted, setMuted] = useState(false);
-  const [volume, setVolume] = useState(0.8);
+  const [volume, setVolume] = useState(initialVolume);
 
   const active = streams.find((s) => s.id === activeId) || streams[0];
 
@@ -90,6 +100,7 @@ export function ScreenStage({ streams, activeId, showStats, onSelect, onClose }:
                 onChange={(e) => {
                   const v = parseFloat(e.target.value);
                   setVolume(v);
+                  onVolumeChange?.(v);
                   if (v > 0 && muted) setMuted(false);
                 }}
                 style={{ width: 76, accentColor: "#5865f2" }}

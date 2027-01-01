@@ -18,6 +18,12 @@ import {
   tuneOpusSdp,
   type VoicePipeline,
 } from "../lib/voicePipeline";
+import { sounds } from "../lib/sounds";
+
+export interface VoiceQuality {
+  rttMs: number | null;
+  lossPct: number;
+}
 
 export interface StreamStats {
   width: number;
@@ -45,6 +51,11 @@ interface UseMeshOptions {
   initialPeers: PeerStatus[];
   onChatMessage: (msg: ChatMessage) => void;
   onReaction: (reaction: ReactionInfo) => void;
+  onMessageEdited?: (messageId: string, content: string, editedAt: number) => void;
+  onMessageDeleted?: (messageId: string) => void;
+  onMessagePinned?: (messageId: string, pinned: boolean) => void;
+  onMessageDelivered?: (messageId: string) => void;
+  onTyping?: (peerId: string, name: string) => void;
   onFileProgress: (id: string, percent: number) => void;
   onUpdateProgress: (percent: number) => void;
   onPeerUpdateOffer: (peerId: string, peerName: string, offer: UpdateOffer) => void;
@@ -199,6 +210,11 @@ export function useMesh({
   initialPeers,
   onChatMessage,
   onReaction,
+  onMessageEdited,
+  onMessageDeleted,
+  onMessagePinned,
+  onMessageDelivered,
+  onTyping,
   onFileProgress,
   onUpdateProgress,
   onPeerUpdateOffer,
@@ -220,6 +236,7 @@ export function useMesh({
   const [speakingPeers, setSpeakingPeers] = useState<Record<string, boolean>>({});
   const [iceStates, setIceStates] = useState<Record<string, { state: string; kind: string }>>({});
   const [streamStats, setStreamStats] = useState<Record<string, StreamStats>>({});
+  const [voiceQuality, setVoiceQuality] = useState<VoiceQuality>({ rttMs: null, lossPct: 0 });
 
   const entriesRef = useRef<Map<string, PeerConnEntry>>(new Map());
   const knownPeersRef = useRef<Map<string, PeerStatus>>(new Map());
@@ -250,6 +267,11 @@ export function useMesh({
   const callbacksRef = useRef({
     onChatMessage,
     onReaction,
+    onMessageEdited,
+    onMessageDeleted,
+    onMessagePinned,
+    onMessageDelivered,
+    onTyping,
     onFileProgress,
     onUpdateProgress,
     onPeerUpdateOffer,
@@ -267,6 +289,11 @@ export function useMesh({
   callbacksRef.current = {
     onChatMessage,
     onReaction,
+    onMessageEdited,
+    onMessageDeleted,
+    onMessagePinned,
+    onMessageDelivered,
+    onTyping,
     onFileProgress,
     onUpdateProgress,
     onPeerUpdateOffer,
@@ -540,7 +567,7 @@ export function useMesh({
   const handleFileRequest = useCallback(async (entry: PeerConnEntry, msg: any) => {
     const dc = entry.filesDc;
     if (!dc || dc.readyState !== "open") return;
-    const { transferId, kind, id } = msg;
+      const { transferId, kind, id, offset: reqOffset } = msg;
     try {
       const meta = await invoke<{ fileName: string; fileSize: number; sha256: string } | null>(
         "get_file_source_meta",
@@ -550,6 +577,8 @@ export function useMesh({
         dc.send(JSON.stringify({ type: "file_err", transferId, error: "Файл отсутствует у друга" }));
         return;
       }
+      const startOffset =
+        typeof reqOffset === "number" && reqOffset > 0 && reqOffset < meta.fileSize ? reqOffset : 0;
       dc.send(
         JSON.stringify({
           type: "file_meta",
@@ -557,10 +586,11 @@ export function useMesh({
           fileName: meta.fileName,
           fileSize: meta.fileSize,
           sha256: meta.sha256,
+          resumeOffset: startOffset,
         })
       );
 
-      let offset = 0;
+      let offset = startOffset;
       const chunkSize = 32 * 1024;
       while (offset < meta.fileSize && dc.readyState === "open") {
         // Basic backpressure control so DataChannel buffer never overflows
@@ -621,7 +651,7 @@ export function useMesh({
             waiter.fileSize = msg.fileSize;
             waiter.expectedSha = msg.sha256 || waiter.expectedSha;
             try {
-              await invoke("begin_incoming_file", {
+              const effectiveOffset = await invoke<number>("begin_incoming_file", {
                 transferId: waiter.transferId,
                 fileName: waiter.fileName,
                 fileSize: waiter.fileSize,
@@ -629,7 +659,10 @@ export function useMesh({
                 isUpdate: waiter.kind === "update",
                 version: waiter.version,
                 notes: waiter.notes,
+                attachmentId: waiter.kind === "attachment" ? waiter.id : null,
+                resumeOffset: typeof msg.resumeOffset === "number" ? msg.resumeOffset : 0,
               });
+              waiter.received = effectiveOffset || 0;
             } catch (e) {
               fileWaitersRef.current.delete(msg.transferId);
               waiter.reject(new Error(String(e)));
@@ -749,11 +782,18 @@ export function useMesh({
         entry.lastSeenAt = Date.now();
 
         if (msg.type === "hello" || msg.type === "state") {
+          const prevInVoice = entry.inVoice;
           if (msg.name) entry.name = msg.name;
           if (msg.color) entry.color = msg.color;
           if (typeof msg.joinedAt === "number") entry.joinedAt = msg.joinedAt;
           if (msg.appVersion) entry.appVersion = msg.appVersion;
-          if (typeof msg.inVoice === "boolean") entry.inVoice = msg.inVoice;
+          if (typeof msg.inVoice === "boolean") {
+            entry.inVoice = msg.inVoice;
+            if (msg.type === "state" && msg.inVoice !== prevInVoice && settingsRef.current.soundEffects) {
+              if (msg.inVoice) sounds.peerJoin();
+              else sounds.peerLeave();
+            }
+          }
           if (typeof msg.muted === "boolean") entry.muted = msg.muted;
           if (typeof msg.deafened === "boolean") entry.deafened = msg.deafened;
           if (typeof msg.screenSharing === "boolean") entry.screenSharing = msg.screenSharing;
@@ -799,6 +839,30 @@ export function useMesh({
             message: msg.message,
           }).catch(() => false);
           if (added) callbacksRef.current.onChatMessage(msg.message);
+          // Send delivery confirmation so sender gets double checkmark!
+          sendOverChatDc(entry, { type: "msg_ack", messageId: msg.message.id });
+        } else if (msg.type === "msg_ack" && msg.messageId) {
+          invoke("mark_message_delivered", { messageId: msg.messageId }).catch(() => {});
+          callbacksRef.current.onMessageDelivered?.(msg.messageId);
+        } else if (msg.type === "edit_msg" && msg.messageId && typeof msg.content === "string") {
+          const ts = typeof msg.editedAt === "number" ? msg.editedAt : Date.now();
+          await invoke("edit_message", {
+            messageId: msg.messageId,
+            content: msg.content,
+            editedAt: ts,
+          }).catch(() => {});
+          callbacksRef.current.onMessageEdited?.(msg.messageId, msg.content, ts);
+        } else if (msg.type === "delete_msg" && msg.messageId) {
+          await invoke("delete_message", { messageId: msg.messageId }).catch(() => {});
+          callbacksRef.current.onMessageDeleted?.(msg.messageId);
+        } else if (msg.type === "pin_msg" && msg.messageId) {
+          await invoke("pin_message", {
+            messageId: msg.messageId,
+            pinned: !!msg.pinned,
+          }).catch(() => {});
+          callbacksRef.current.onMessagePinned?.(msg.messageId, !!msg.pinned);
+        } else if (msg.type === "typing") {
+          callbacksRef.current.onTyping?.(entry.peerId, entry.name);
         } else if (msg.type === "reaction" && msg.reaction) {
           const added = await invoke<boolean>("persist_incoming_reaction", {
             reaction: msg.reaction,
@@ -1578,8 +1642,14 @@ export function useMesh({
       if (!inVoiceRef.current) return;
       const now = Date.now();
       let anySending = false;
+      let bestRtt: number | null = null;
+      let totalRecvPkts = 0;
+      let totalLostPkts = 0;
       for (const entry of entriesRef.current.values()) {
         if (!isEntryHealthy(entry)) continue;
+        if (entry.rttMs !== null) {
+          bestRtt = bestRtt === null ? entry.rttMs : Math.max(bestRtt, entry.rttMs);
+        }
         const dirOk = entry.pc
           .getTransceivers()
           .some(
@@ -1587,24 +1657,32 @@ export function useMesh({
               t.sender.track?.kind === "audio" &&
               (t.currentDirection === "sendrecv" || t.currentDirection === "sendonly")
           );
-        if (!dirOk) continue;
         try {
           const stats = await entry.pc.getStats();
           let sent = 0;
           stats.forEach((r: any) => {
             if (r.type === "outbound-rtp" && r.kind === "audio") sent += r.bytesSent || 0;
+            if (r.type === "inbound-rtp" && r.kind === "audio") {
+              totalRecvPkts += r.packetsReceived || 0;
+              totalLostPkts += r.packetsLost || 0;
+            }
           });
-          if (typeof entry.lastAudioBytesSent === "number" && sent > entry.lastAudioBytesSent) {
-            entry.lastAudioSentActiveAt = now;
-          }
-          entry.lastAudioBytesSent = sent;
-          if (entry.lastAudioSentActiveAt && now - entry.lastAudioSentActiveAt < 1400) {
-            anySending = true;
+          if (dirOk) {
+            if (typeof entry.lastAudioBytesSent === "number" && sent > entry.lastAudioBytesSent) {
+              entry.lastAudioSentActiveAt = now;
+            }
+            entry.lastAudioBytesSent = sent;
+            if (entry.lastAudioSentActiveAt && now - entry.lastAudioSentActiveAt < 1400) {
+              anySending = true;
+            }
           }
         } catch {}
       }
       localSendingRtpRef.current = anySending;
       setLocalSendingRtp(anySending);
+      const totalPkts = totalRecvPkts + totalLostPkts;
+      const lossPct = totalPkts > 0 ? Math.min(100, Math.round((totalLostPkts / totalPkts) * 1000) / 10) : 0;
+      setVoiceQuality({ rttMs: bestRtt, lossPct });
     }, 350);
 
     // Self-healing voice watchdog: ensures every open peer actually has an active sendrecv/sendonly audio track
@@ -1723,6 +1801,39 @@ export function useMesh({
     [sendOverChatDc, sendSignalSafe]
   );
 
+  const broadcastEditMessage = useCallback(
+    (messageId: string, content: string, editedAt: number) => {
+      for (const entry of entriesRef.current.values()) {
+        sendOverChatDc(entry, { type: "edit_msg", messageId, content, editedAt });
+      }
+    },
+    [sendOverChatDc]
+  );
+
+  const broadcastDeleteMessage = useCallback(
+    (messageId: string) => {
+      for (const entry of entriesRef.current.values()) {
+        sendOverChatDc(entry, { type: "delete_msg", messageId });
+      }
+    },
+    [sendOverChatDc]
+  );
+
+  const broadcastPinMessage = useCallback(
+    (messageId: string, pinned: boolean) => {
+      for (const entry of entriesRef.current.values()) {
+        sendOverChatDc(entry, { type: "pin_msg", messageId, pinned });
+      }
+    },
+    [sendOverChatDc]
+  );
+
+  const broadcastTyping = useCallback(() => {
+    for (const entry of entriesRef.current.values()) {
+      sendOverChatDc(entry, { type: "typing" });
+    }
+  }, [sendOverChatDc]);
+
   const broadcastReaction = useCallback(
     (reaction: ReactionInfo) => {
       let anyDirect = false;
@@ -1833,21 +1944,31 @@ export function useMesh({
       }
       const transferId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       return new Promise((resolve, reject) => {
-        fileWaitersRef.current.set(transferId, {
-          transferId,
-          peerId,
-          kind,
-          id,
-          fileName,
-          fileSize,
-          expectedSha,
-          received: 0,
-          version,
-          notes,
-          resolve,
-          reject,
-        });
-        entry.filesDc!.send(JSON.stringify({ type: "file_req", transferId, kind, id }));
+        invoke<number>("get_partial_file_size", { kind, id, fileName })
+          .catch(() => 0)
+          .then((offset) => {
+            if (!entry.filesDc || entry.filesDc.readyState !== "open") {
+              reject(new Error("Прямой P2P-канал с другом закрылся"));
+              return;
+            }
+            fileWaitersRef.current.set(transferId, {
+              transferId,
+              peerId,
+              kind,
+              id,
+              fileName,
+              fileSize,
+              expectedSha,
+              received: offset || 0,
+              version,
+              notes,
+              resolve,
+              reject,
+            });
+            entry.filesDc.send(
+              JSON.stringify({ type: "file_req", transferId, kind, id, offset: offset || 0 })
+            );
+          });
       });
     },
     []
@@ -1902,6 +2023,7 @@ export function useMesh({
         requestedMode,
         {
           micDeviceId: s.micDeviceId,
+          micDeviceLabel: s.micDeviceLabel,
           echoCancellation: s.echoCancellation,
           autoGainControl: s.autoGainControl,
         },
@@ -1974,6 +2096,7 @@ export function useMesh({
         }
       }
       broadcastVoiceState();
+      if (settingsRef.current.soundEffects) sounds.voiceJoin();
       callbacksRef.current.onToast(
         pipeline.activeMode === "rnnoise"
           ? "Вы в голосе (ИИ-шумодав RNNoise активен)"
@@ -2080,6 +2203,7 @@ export function useMesh({
       }
     }
     broadcastVoiceState();
+    if (settingsRef.current.soundEffects) sounds.voiceLeave();
     netLog("Выход из голоса");
   }, [broadcastVoiceState, stopScreenShare]);
 
@@ -2089,6 +2213,7 @@ export function useMesh({
     mutedRef.current = next;
     applyLocalAudioEnabled();
     broadcastVoiceState();
+    if (settingsRef.current.soundEffects) sounds.muteToggle(next);
   }, [applyLocalAudioEnabled, broadcastVoiceState]);
 
   const toggleDeafen = useCallback(() => {
@@ -2097,7 +2222,63 @@ export function useMesh({
     deafenedRef.current = next;
     applyLocalAudioEnabled();
     broadcastVoiceState();
+    if (settingsRef.current.soundEffects) sounds.muteToggle(next);
   }, [applyLocalAudioEnabled, broadcastVoiceState]);
+
+  // Listen to Windows global hotkeys (works over full-screen games & minimized to tray)
+  useEffect(() => {
+    const u1 = listen<{ action: string; pressed?: boolean }>("global-hotkey", (ev) => {
+      if (!inVoiceRef.current) return;
+      const { action, pressed } = ev.payload || {};
+      if (action === "mute") {
+        toggleMute();
+      } else if (action === "deafen") {
+        toggleDeafen();
+      } else if (action === "ptt" && settingsRef.current.inputMode === "ptt") {
+        pttPressedRef.current = !!pressed;
+        applyLocalAudioEnabled();
+      }
+    });
+    const u2 = listen<{ action: string }>("tray-action", (ev) => {
+      const action = ev.payload?.action;
+      if (action === "toggle_mute") {
+        toggleMute();
+      } else if (action === "leave_voice" && inVoiceRef.current) {
+        leaveVoice();
+      }
+    });
+    return () => {
+      u1.then((fn) => fn()).catch(() => {});
+      u2.then((fn) => fn()).catch(() => {});
+    };
+  }, [applyLocalAudioEnabled, leaveVoice, toggleDeafen, toggleMute]);
+
+  // Push active speakers to the always-on-top game overlay window
+  useEffect(() => {
+    if (!settings.showOverlay) return;
+    const list: Array<{ peerId: string; name: string; color: string; speaking: boolean; muted: boolean }> = [];
+    if (inVoice && profile) {
+      list.push({
+        peerId: localPeerId,
+        name: profile.name,
+        color: profile.color,
+        speaking: localSpeaking,
+        muted,
+      });
+    }
+    for (const p of peers) {
+      if (p.connected && p.inVoice) {
+        list.push({
+          peerId: p.peerId,
+          name: p.name,
+          color: p.color,
+          speaking: !!speakingPeers[p.peerId],
+          muted: p.muted,
+        });
+      }
+    }
+    invoke("update_overlay_state", { items: list }).catch(() => {});
+  }, [settings.showOverlay, inVoice, profile, localPeerId, localSpeaking, muted, peers, speakingPeers]);
 
   const toggleScreenShare = useCallback(async () => {
     if (screenSharingRef.current) {
@@ -2140,6 +2321,7 @@ export function useMesh({
         }
       }
       broadcastVoiceState();
+      if (settingsRef.current.soundEffects) sounds.voiceJoin();
       callbacksRef.current.onToast("Показ экрана запущен", "success");
     } catch {
       callbacksRef.current.onToast("Не удалось запустить показ экрана", "warn");
@@ -2345,6 +2527,7 @@ export function useMesh({
     speakingPeers,
     iceStates,
     streamStats,
+    voiceQuality,
     joinVoice,
     leaveVoice,
     toggleMute,
@@ -2353,6 +2536,10 @@ export function useMesh({
     stopScreenShare,
     restartPeerIce,
     broadcastChatMessage,
+    broadcastEditMessage,
+    broadcastDeleteMessage,
+    broadcastPinMessage,
+    broadcastTyping,
     broadcastReaction,
     reconnectAll,
     resolvePending,

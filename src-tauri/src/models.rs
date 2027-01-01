@@ -31,6 +31,8 @@ pub struct RoomConfig {
     pub secret: String,
     pub bootstrap_peers: Vec<PeerEndpointInfo>,
     pub custom_relay_url: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
     pub created_at: i64,
 }
 
@@ -47,13 +49,17 @@ pub struct IceServerSetting {
 pub struct AppSettings {
     // Audio
     pub mic_device_id: String,
+    pub mic_device_label: String,
     pub speaker_device_id: String,
     pub noise_suppression: bool,
-    pub noise_suppression_mode: String, // "rnnoise" | "browser" | "off"
+    pub noise_suppression_mode: String, // "rnnoise" | "gtcrn" | "browser" | "off"
     pub echo_cancellation: bool,
     pub auto_gain_control: bool,
     pub input_mode: String, // "vad" | "ptt"
     pub ptt_key: String,    // e.g. "Space", "KeyV", "ControlLeft"
+    pub global_ptt_enabled: bool,
+    pub global_mute_key: String,
+    pub global_deafen_key: String,
     pub vad_threshold: f32, // 0.001..0.15
     pub mic_gain: f32,      // 0.5..4.0 (1.0 = 100%)
     pub peer_volumes: HashMap<String, f32>, // peer_id -> 0.0..2.0
@@ -63,11 +69,13 @@ pub struct AppSettings {
     pub screen_fps: u32,           // 15 | 30 | 60
     pub screen_share_audio: bool,
     pub show_stream_stats: bool,
+    pub stream_volume: f32,
 
     // Network & Reliability
     pub network_mode: String, // "auto" | "lan_only" | "relay_preferred"
     pub enable_lan_discovery: bool,
     pub custom_relay_url: String, // optional custom ntfy signaling server URL (empty = https://ntfy.sh)
+    pub backup_relay_urls: Vec<String>,
     pub stun_servers: Vec<String>,
     pub turn_server: Option<IceServerSetting>,
     pub auto_reconnect: bool,
@@ -86,12 +94,15 @@ pub struct AppSettings {
     pub notify_peer_join: bool,
     pub compact_mode: bool,
     pub sound_effects: bool,
+    pub close_to_tray: bool,
+    pub show_overlay: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             mic_device_id: String::new(),
+            mic_device_label: String::new(),
             speaker_device_id: String::new(),
             noise_suppression: true,
             noise_suppression_mode: "rnnoise".to_string(),
@@ -99,6 +110,9 @@ impl Default for AppSettings {
             auto_gain_control: true,
             input_mode: "vad".to_string(),
             ptt_key: "KeyV".to_string(),
+            global_ptt_enabled: true,
+            global_mute_key: "F9".to_string(),
+            global_deafen_key: "F10".to_string(),
             vad_threshold: 0.06,
             mic_gain: 1.0,
             peer_volumes: HashMap::new(),
@@ -107,10 +121,12 @@ impl Default for AppSettings {
             screen_fps: 30,
             screen_share_audio: true,
             show_stream_stats: false,
+            stream_volume: 0.8,
 
             network_mode: "auto".to_string(),
             enable_lan_discovery: true,
             custom_relay_url: String::new(),
+            backup_relay_urls: vec!["https://ntfy.envs.net".to_string()],
             stun_servers: vec![
                 "stun:stun.l.google.com:19302".to_string(),
                 "stun:stun1.l.google.com:19302".to_string(),
@@ -131,6 +147,8 @@ impl Default for AppSettings {
             notify_peer_join: true,
             compact_mode: false,
             sound_effects: true,
+            close_to_tray: true,
+            show_overlay: false,
         }
     }
 }
@@ -172,6 +190,14 @@ pub struct ChatMessage {
     pub content: String,
     pub reply_to_id: Option<String>,
     pub created_at: i64,
+    #[serde(default)]
+    pub edited_at: Option<i64>,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub delivered: bool,
     pub attachments: Vec<AttachmentInfo>,
     pub reactions: Vec<ReactionInfo>,
 }
@@ -280,98 +306,6 @@ pub struct BootstrapState {
     pub blocked_peers: Vec<BlockedPeer>,
 }
 
-// ==========================================
-// Wire protocol messages over iroh QUIC
-// ==========================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WireMessage {
-    Hello {
-        room_id: String,
-        room_secret: String,
-        peer_id: String,
-        name: String,
-        color: String,
-        joined_at: i64,
-        app_version: String,
-        update_offer: Option<UpdateOffer>,
-        in_voice: bool,
-        muted: bool,
-        deafened: bool,
-        screen_sharing: bool,
-        relay_url: Option<String>,
-        direct_addrs: Vec<String>,
-    },
-    WaitingApproval {
-        peer_id: String,
-        name: String,
-    },
-    HelloAck {
-        ok: bool,
-        reason: Option<String>,
-        peer_id: String,
-        name: String,
-        color: String,
-        joined_at: i64,
-        app_version: String,
-        update_offer: Option<UpdateOffer>,
-        in_voice: bool,
-        muted: bool,
-        deafened: bool,
-        screen_sharing: bool,
-        relay_url: Option<String>,
-        direct_addrs: Vec<String>,
-        known_peers: Vec<PeerEndpointInfo>,
-    },
-    Ping {
-        nonce: u64,
-        sent_at_ms: i64,
-    },
-    Pong {
-        nonce: u64,
-        sent_at_ms: i64,
-    },
-    PeerState {
-        peer_id: String,
-        name: String,
-        color: String,
-        in_voice: bool,
-        muted: bool,
-        deafened: bool,
-        screen_sharing: bool,
-        joined_at: i64,
-    },
-    PeerList {
-        peers: Vec<PeerEndpointInfo>,
-    },
-    ChatMessage {
-        message: ChatMessage,
-    },
-    Reaction {
-        reaction: ReactionInfo,
-    },
-    SyncRequest {
-        since_ts: i64,
-        known_message_ids: Vec<String>,
-    },
-    SyncResponse {
-        messages: Vec<ChatMessage>,
-        reactions: Vec<ReactionInfo>,
-    },
-    RtcSignal {
-        from_peer_id: String,
-        to_peer_id: String,
-        payload: serde_json::Value,
-    },
-    UpdateOfferBroadcast {
-        offer: UpdateOffer,
-    },
-    Leave {
-        peer_id: String,
-    },
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateOffer {
@@ -380,29 +314,4 @@ pub struct UpdateOffer {
     pub file_size: u64,
     pub sha256: String,
     pub notes: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum StreamRequest {
-    GetFile {
-        room_secret: String,
-        attachment_id: String,
-        sha256: String,
-    },
-    GetUpdate {
-        room_secret: String,
-        version: String,
-        sha256: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StreamResponseHeader {
-    pub ok: bool,
-    pub error: Option<String>,
-    pub file_name: Option<String>,
-    pub file_size: u64,
-    pub sha256: Option<String>,
 }
