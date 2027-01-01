@@ -41,20 +41,63 @@ interface MessageItemProps {
   onToggleKeepForever?: (attachmentId: string, keep: boolean) => void;
 }
 
-function renderHighlighted(text: string, query?: string) {
+function renderSearchMatches(text: string, query?: string, keyPrefix = "") {
   const q = query?.trim();
   if (!q) return text;
   const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const parts = text.split(new RegExp(`(${escaped})`, "gi"));
   return parts.map((part, i) =>
     part.toLowerCase() === q.toLowerCase() ? (
-      <mark key={i} className="search-hl">
+      <mark key={`${keyPrefix}m${i}`} className="search-hl">
         {part}
       </mark>
     ) : (
       part
     )
   );
+}
+
+function renderHighlighted(text: string, query?: string) {
+  const urlRe = /(https?:\/\/[^\s<>]+)/gi;
+  const parts = text.split(urlRe);
+  return parts.map((part, i) => {
+    if (/^https?:\/\//i.test(part)) {
+      let cleanUrl = part;
+      let trailing = "";
+      while (/[.,;:!?'"\]]$/.test(cleanUrl)) {
+        trailing = cleanUrl.slice(-1) + trailing;
+        cleanUrl = cleanUrl.slice(0, -1);
+      }
+      while (cleanUrl.endsWith(")")) {
+        const opens = (cleanUrl.match(/\(/g) || []).length;
+        const closes = (cleanUrl.match(/\)/g) || []).length;
+        if (closes > opens) {
+          trailing = ")" + trailing;
+          cleanUrl = cleanUrl.slice(0, -1);
+        } else {
+          break;
+        }
+      }
+      return (
+        <span key={`u${i}`}>
+          <a
+            href={cleanUrl}
+            className="msg-link"
+            title={`Открыть в браузере: ${cleanUrl}`}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              invoke("open_external_url", { url: cleanUrl }).catch(() => {});
+            }}
+          >
+            {renderSearchMatches(cleanUrl, query, `u${i}-`)}
+          </a>
+          {trailing ? renderSearchMatches(trailing, query, `t${i}-`) : null}
+        </span>
+      );
+    }
+    return <span key={`p${i}`}>{renderSearchMatches(part, query, `p${i}-`)}</span>;
+  });
 }
 
 function AttachmentView({

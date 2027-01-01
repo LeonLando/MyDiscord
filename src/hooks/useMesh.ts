@@ -155,18 +155,32 @@ function waitForIceGather(pc: RTCPeerConnection, timeoutMs = 3500): Promise<void
   if (pc.iceGatheringState === "complete") return Promise.resolve();
   return new Promise((resolve) => {
     let done = false;
+    let graceTimer: number | undefined;
     const finish = () => {
       if (done) return;
       done = true;
       pc.removeEventListener("icegatheringstatechange", onChange);
+      pc.removeEventListener("icecandidate", onCand);
       window.clearTimeout(timer);
+      if (graceTimer) window.clearTimeout(graceTimer);
       resolve();
     };
     const onChange = () => {
       if (pc.iceGatheringState === "complete") finish();
     };
+    // As soon as a real non-WARP srflx candidate arrives (e.g. from stun.sipnet.ru in ~80ms),
+    // wait just 400ms for extra host/srflx candidates instead of stalling 3.5s on both Offer & Answer!
+    const onCand = (ev: RTCPeerConnectionIceEvent) => {
+      const c = ev.candidate?.candidate || "";
+      if (!c) return;
+      const m = c.match(/\s(\d+\.\d+\.\d+\.\d+)\s+\d+\s+typ srflx/);
+      if (m && !isWarpOrFakeIp(m[1]) && !graceTimer) {
+        graceTimer = window.setTimeout(finish, 400);
+      }
+    };
     const timer = window.setTimeout(finish, timeoutMs);
     pc.addEventListener("icegatheringstatechange", onChange);
+    pc.addEventListener("icecandidate", onCand);
   });
 }
 
@@ -1688,6 +1702,18 @@ export function useMesh({
       sendAnnounce(null, "announce");
     }
   }, [signalingOnline, roomId, profile?.id, sendAnnounce]);
+
+  // Send a best-effort "leave" when the window closes so friends immediately drop our dead PC
+  // instead of waiting for ICE disconnected timeout on restart.
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      for (const entry of entriesRef.current.values()) {
+        sendOverChatDc(entry, { type: "leave" });
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [sendOverChatDc]);
 
   // Self-healing periodic retry with exponential backoff:
   // Sends ONE broadcast announce per retry (instead of 1 per offline peer) to conserve relay quotas!

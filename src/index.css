@@ -904,6 +904,16 @@ mark.search-hl {
   font-size: 14.5px;
 }
 
+.msg-link {
+  color: #00a8fc;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.msg-link:hover {
+  text-decoration: underline;
+}
+
 .msg-hover-actions {
   position: absolute;
   top: -12px;

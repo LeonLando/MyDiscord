@@ -352,6 +352,7 @@ impl SignalingClient {
     async fn listen_single_loop(self: Arc<Self>, cur_base: String) {
         // Use ?since=45s so messages sent during a brief SSE blip are not dropped (deduped by seen_ids)
         let mut backoff_secs = 2u64;
+        let mut logged_once = false;
 
         while !self.shutdown.load(Ordering::Relaxed) {
             let url = format!("{}/{}/json?since=45s", cur_base, self.topic);
@@ -374,8 +375,11 @@ impl SignalingClient {
                             serde_json::json!({ "connected": true, "url": active }),
                         );
                     }
-                    self.log_event(format!("Сигналинг подключён: {cur_base} (E2E AES-256-GCM)"))
-                        .await;
+                    if !was_connected || !logged_once {
+                        logged_once = true;
+                        self.log_event(format!("Сигналинг подключён: {cur_base} (E2E AES-256-GCM)"))
+                            .await;
+                    }
 
                     let mut stream = resp.bytes_stream();
                     let mut buf = String::new();

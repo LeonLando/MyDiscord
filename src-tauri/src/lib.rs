@@ -1550,6 +1550,21 @@ async fn open_file_default(
     Ok(())
 }
 
+#[tauri::command]
+async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Некорректная ссылка".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return Err("Разрешены только http:// и https:// ссылки".to_string()),
+    }
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let storage = Arc::new(storage::Storage::open().expect("Failed to initialize SQLite storage"));
@@ -1639,6 +1654,7 @@ pub fn run() {
             rotate_room_secret,
             reveal_in_folder,
             open_file_default,
+            open_external_url,
         ])
         .on_window_event(move |window, event| {
             if window.label() != "main" {
