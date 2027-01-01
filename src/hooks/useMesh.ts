@@ -118,16 +118,23 @@ interface PeerConnEntry {
 function buildIceConfig(settings: AppSettings): RTCConfiguration {
   const servers: RTCIceServer[] = [];
   if (settings.networkMode !== "lan_only") {
+    const ordered: string[] = [];
+    // Always prioritize direct non-Cloudflare STUN first so fake-ip/WARP tunnels
+    // (198.18.0.0/15 -> 104.28.x.x) do not drown out the real ISP srflx candidate.
+    for (const direct of ["stun:stun.sipnet.ru:3478", "stun:stun.sipnet.net:3478"]) {
+      ordered.push(direct);
+    }
     for (const raw of settings.stunServers) {
       const s = raw.trim();
-      if (s && !s.includes("nextcloud.com")) servers.push({ urls: s });
+      if (s && !s.includes("nextcloud.com") && !ordered.includes(s)) {
+        ordered.push(s);
+      }
     }
-    if (servers.length === 0) {
-      servers.push(
-        { urls: "stun:stun.l.google.com:19302" },
-        { urls: "stun:stun.cloudflare.com:3478" },
-        { urls: "stun:stun.sipnet.ru:3478" }
-      );
+    for (const fallback of ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"]) {
+      if (!ordered.includes(fallback)) ordered.push(fallback);
+    }
+    for (const s of ordered) {
+      servers.push({ urls: s });
     }
     if (settings.turnServer && settings.turnServer.urls.trim()) {
       servers.push({
@@ -144,7 +151,7 @@ function buildIceConfig(settings: AppSettings): RTCConfiguration {
   };
 }
 
-function waitForIceGather(pc: RTCPeerConnection, timeoutMs = 2600): Promise<void> {
+function waitForIceGather(pc: RTCPeerConnection, timeoutMs = 3500): Promise<void> {
   if (pc.iceGatheringState === "complete") return Promise.resolve();
   return new Promise((resolve) => {
     let done = false;
@@ -175,12 +182,43 @@ function resolutionConstraints(res: string, fps: number): MediaTrackConstraints 
   return base;
 }
 
+function isWarpOrFakeIp(ip: string): boolean {
+  return ip.startsWith("104.28.") || ip.startsWith("198.18.") || ip.startsWith("198.19.");
+}
+
+function stripHijackedSrflx(sdp?: string | null): { sdp: string; dropped: number } {
+  if (!sdp) return { sdp: sdp || "", dropped: 0 };
+  const lines = sdp.split("\r\n");
+  const srflxIps: string[] = [];
+  for (const line of lines) {
+    if (!line.startsWith("a=candidate:") || !line.includes(" typ srflx ")) continue;
+    const parts = line.split(/\s+/);
+    if (parts[4]) srflxIps.push(parts[4]);
+  }
+  const hasRealSrflx = srflxIps.some((ip) => !isWarpOrFakeIp(ip));
+  if (!hasRealSrflx) return { sdp, dropped: 0 };
+  let dropped = 0;
+  const kept = lines.filter((line) => {
+    if (line.startsWith("a=candidate:") && line.includes(" typ srflx ")) {
+      const ip = line.split(/\s+/)[4] || "";
+      if (isWarpOrFakeIp(ip)) {
+        dropped++;
+        return false;
+      }
+    }
+    return true;
+  });
+  return { sdp: kept.join("\r\n"), dropped };
+}
+
 function summarizeCandidates(sdp?: string | null): string {
   if (!sdp) return "0";
   const host = (sdp.match(/typ host/g) || []).length;
-  const srflx = (sdp.match(/typ srflx/g) || []).length;
+  const srflxMatches = Array.from(sdp.matchAll(/a=candidate:[^\r\n]+\s(\d+\.\d+\.\d+\.\d+)\s+\d+\s+typ srflx/g));
+  const srflxIps = Array.from(new Set(srflxMatches.map((m) => m[1])));
   const relay = (sdp.match(/typ relay/g) || []).length;
-  return `host=${host} srflx=${srflx} relay=${relay}`;
+  const srflxStr = srflxIps.length > 0 ? `${srflxMatches.length}[${srflxIps.join(",")}]` : `${srflxMatches.length}`;
+  return `host=${host} srflx=${srflxStr} relay=${relay}`;
 }
 
 function summarizeAudioDir(pc: RTCPeerConnection): string {
@@ -193,8 +231,9 @@ function summarizeAudioDir(pc: RTCPeerConnection): string {
 
 function tuneDesc(desc: RTCSessionDescription | RTCSessionDescriptionInit | null): RTCSessionDescriptionInit | null {
   if (!desc) return null;
-  const sdp = tuneOpusSdp(desc.sdp);
-  return { type: desc.type, sdp };
+  const tuned = tuneOpusSdp(desc.sdp);
+  const cleaned = stripHijackedSrflx(tuned);
+  return { type: desc.type, sdp: cleaned.sdp };
 }
 
 function netLog(msg: string) {
@@ -1341,7 +1380,8 @@ export function useMesh({
           pcs === "failed" ||
           pcs === "closed";
         const age = Date.now() - (existing.offerStartedAt || 0);
-        if (!isDead && age < 12000) {
+        const maxWait = ice === "checking" ? 25000 : 12000;
+        if (!isDead && age < maxWait) {
           return;
         }
       }
@@ -1355,10 +1395,11 @@ export function useMesh({
         entry.makingOffer = true;
         const offer = await entry.pc.createOffer();
         await entry.pc.setLocalDescription(offer);
-        await waitForIceGather(entry.pc, 2600);
+        await waitForIceGather(entry.pc, 3500);
         // Check if this entry was superseded while gathering ICE
         if (entriesRef.current.get(peerId) !== entry || entry.offerId !== offerId) return;
-        const candSum = summarizeCandidates(entry.pc.localDescription?.sdp);
+        const cleanedOffer = stripHijackedSrflx(entry.pc.localDescription?.sdp);
+        const candSum = `${summarizeCandidates(cleanedOffer.sdp)}${cleanedOffer.dropped > 0 ? ` (без ${cleanedOffer.dropped} warp)` : ""}`;
         entry.offerCandidatesSummary = candSum;
         netLog(`Отправлен WebRTC Offer → ${name} (${candSum})`);
         await sendSignalSafe(peerId, "rtc_offer", {
@@ -1451,8 +1492,13 @@ export function useMesh({
 
         // Deterministic single initiator avoids dual-dial collision!
         const existing = entriesRef.current.get(fromId);
-        if (!isEntryHealthy(existing) && localPeerIdRef.current < fromId) {
-          await initiateBundledOffer(fromId, name, color);
+        if (!isEntryHealthy(existing)) {
+          if (env.kind === "announce") {
+            netLog(`Получен announce от ${name} (v${meta.appVersion || "?"})`);
+          }
+          if (localPeerIdRef.current < fromId) {
+            await initiateBundledOffer(fromId, name, color);
+          }
         }
       } else if (env.kind === "waiting_approval") {
         // Block voice/screen immediately until ANY room member approves us
@@ -1543,7 +1589,8 @@ export function useMesh({
         const recentlyConnecting =
           !!existing &&
           !isDeadZombie &&
-          Date.now() - (existing.offerStartedAt || 0) < 12000;
+          Date.now() - (existing.offerStartedAt || 0) <
+            (existing.pc.iceConnectionState === "checking" ? 25000 : 12000);
 
         netLog(`Получен WebRTC Offer от ${name}`);
         // Always replace dead/disconnected zombie PCs immediately!
@@ -1559,9 +1606,10 @@ export function useMesh({
         try {
           await entry.pc.setRemoteDescription(env.payload.description);
           await entry.pc.setLocalDescription();
-          await waitForIceGather(entry.pc, 2600);
+          await waitForIceGather(entry.pc, 3500);
           if (entriesRef.current.get(fromId) !== entry) return;
-          const candSum = summarizeCandidates(entry.pc.localDescription?.sdp);
+          const cleanedAns = stripHijackedSrflx(entry.pc.localDescription?.sdp);
+          const candSum = `${summarizeCandidates(cleanedAns.sdp)}${cleanedAns.dropped > 0 ? ` (без ${cleanedAns.dropped} warp)` : ""}`;
           entry.offerCandidatesSummary = candSum;
           netLog(`Отправлен WebRTC Answer → ${name} (${candSum})`);
           await sendSignalSafe(fromId, "rtc_answer", {
@@ -1657,9 +1705,12 @@ export function useMesh({
         if (pendingRef.current.has(kp.peerId)) return false;
         const entry = entriesRef.current.get(kp.peerId);
         if (isEntryHealthy(entry)) return false;
-        if (entry && entry.offerStartedAt && now - entry.offerStartedAt < 12_000) {
+        if (entry && entry.offerStartedAt) {
           const ice = entry.pc.iceConnectionState;
-          if (ice !== "failed" && ice !== "disconnected" && ice !== "closed") return false;
+          const waitLimit = ice === "checking" ? 25000 : 12000;
+          if (now - entry.offerStartedAt < waitLimit && ice !== "failed" && ice !== "disconnected" && ice !== "closed") {
+            return false;
+          }
         }
         return true;
       });

@@ -135,10 +135,10 @@ impl Default for AppSettings {
             custom_relay_url: String::new(),
             backup_relay_urls: vec!["https://ntfy.envs.net".to_string()],
             stun_servers: vec![
-                "stun:stun.l.google.com:19302".to_string(),
-                "stun:stun1.l.google.com:19302".to_string(),
-                "stun:stun.cloudflare.com:3478".to_string(),
                 "stun:stun.sipnet.ru:3478".to_string(),
+                "stun:stun.sipnet.net:3478".to_string(),
+                "stun:stun.l.google.com:19302".to_string(),
+                "stun:stun.cloudflare.com:3478".to_string(),
             ],
             turn_server: None,
             auto_reconnect: true,
