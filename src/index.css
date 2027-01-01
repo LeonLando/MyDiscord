@@ -114,6 +114,147 @@ button:disabled {
   color: var(--text-subtle);
 }
 
+/* Discord-style Room Rail (far left) */
+.rooms-rail {
+  width: 68px;
+  min-width: 68px;
+  background: var(--bg-tertiary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 12px 0;
+  gap: 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border-right: 1px solid var(--border);
+  user-select: none;
+}
+
+.rooms-rail::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+.room-rail-wrap {
+  position: relative;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.room-rail-pill {
+  position: absolute;
+  left: 0;
+  width: 4px;
+  height: 0;
+  border-radius: 0 4px 4px 0;
+  background: var(--text-normal);
+  transition: height 0.16s ease;
+}
+
+.room-rail-wrap:hover .room-rail-pill {
+  height: 20px;
+}
+
+.room-rail-wrap.active .room-rail-pill {
+  height: 38px;
+}
+
+.room-rail-btn {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  background: var(--bg-primary);
+  color: var(--text-normal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: -0.02em;
+  transition: border-radius 0.18s ease, background 0.18s ease, color 0.18s ease, transform 0.12s ease;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.room-rail-btn:hover {
+  border-radius: 15px;
+}
+
+.room-rail-wrap.active .room-rail-btn {
+  border-radius: 15px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.room-rail-sep {
+  width: 32px;
+  height: 2px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  margin: 2px 0;
+  flex-shrink: 0;
+}
+
+.room-rail-add {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  background: var(--bg-primary);
+  color: var(--green);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-radius 0.18s ease, background 0.18s ease, color 0.18s ease;
+  flex-shrink: 0;
+}
+
+.room-rail-add:hover {
+  border-radius: 15px;
+  background: var(--green);
+  color: #fff;
+}
+
+.room-ctx-menu {
+  position: fixed;
+  z-index: 950;
+  min-width: 196px;
+  background: #111214;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 6px;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.room-ctx-item {
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 5px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-subtle);
+}
+
+.room-ctx-item:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.room-ctx-item.danger {
+  color: #f27a7d;
+}
+
+.room-ctx-item.danger:hover {
+  background: var(--red);
+  color: #fff;
+}
+
 /* Sidebar */
 .sidebar {
   width: 262px;

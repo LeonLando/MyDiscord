@@ -83,6 +83,7 @@ async fn get_bootstrap_state(
 ) -> Result<BootstrapState, String> {
     let profile = state.storage.get_profile().map_err(|e| e.to_string())?;
     let room = state.storage.get_room().map_err(|e| e.to_string())?;
+    let rooms = state.storage.list_rooms().unwrap_or_default();
     let settings = state.storage.get_settings().map_err(|e| e.to_string())?;
     let local_update = updater::load_local_update_artifact(&state.storage);
 
@@ -135,6 +136,7 @@ async fn get_bootstrap_state(
         app_version: APP_VERSION.to_string(),
         profile,
         room,
+        rooms,
         settings,
         invite_code,
         local_peer_id: state.local_peer_id.clone(),
@@ -213,7 +215,8 @@ async fn create_room(
     state.storage.save_room(&room).map_err(|e| e.to_string())?;
     start_or_restart_signaling(&state, &app).await;
     let invite = encode_invite(&room).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({ "room": room, "inviteCode": invite }))
+    let rooms = state.storage.list_rooms().unwrap_or_default();
+    Ok(serde_json::json!({ "room": room, "rooms": rooms, "inviteCode": invite }))
 }
 
 #[tauri::command]
@@ -255,9 +258,80 @@ async fn join_room_by_invite(
         .storage
         .list_messages(&room.room_id, 300)
         .unwrap_or_default();
+    let rooms = state.storage.list_rooms().unwrap_or_default();
 
     Ok(serde_json::json!({
         "room": room,
+        "rooms": rooms,
+        "inviteCode": invite,
+        "messages": messages,
+    }))
+}
+
+#[tauri::command]
+async fn switch_room(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    room_id: String,
+) -> Result<serde_json::Value, String> {
+    let rooms = state.storage.list_rooms().map_err(|e| e.to_string())?;
+    let room = rooms
+        .iter()
+        .find(|r| r.room_id == room_id)
+        .cloned()
+        .ok_or_else(|| "Комната не найдена".to_string())?;
+    state.storage.save_room(&room).map_err(|e| e.to_string())?;
+    start_or_restart_signaling(&state, &app).await;
+    let invite = encode_invite(&room).map_err(|e| e.to_string())?;
+    let messages = state
+        .storage
+        .list_messages(&room.room_id, 300)
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "room": room,
+        "rooms": rooms,
+        "inviteCode": invite,
+        "messages": messages,
+    }))
+}
+
+#[tauri::command]
+async fn remove_room(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    room_id: String,
+) -> Result<serde_json::Value, String> {
+    let active_id = state.storage.get_room().ok().flatten().map(|r| r.room_id);
+    let rooms = state
+        .storage
+        .remove_room_entry(&room_id)
+        .map_err(|e| e.to_string())?;
+
+    let next_room = if active_id.as_deref() == Some(&room_id) {
+        if let Some(first) = rooms.first().cloned() {
+            state.storage.save_room(&first).map_err(|e| e.to_string())?;
+            start_or_restart_signaling(&state, &app).await;
+            Some(first)
+        } else {
+            if let Some(old) = state.signaling.write().await.take() {
+                old.stop();
+            }
+            let _ = state.storage.clear_active_room();
+            None
+        }
+    } else {
+        state.storage.get_room().ok().flatten()
+    };
+
+    let invite = next_room.as_ref().and_then(|r| encode_invite(r).ok());
+    let messages = next_room
+        .as_ref()
+        .map(|r| state.storage.list_messages(&r.room_id, 300).unwrap_or_default())
+        .unwrap_or_default();
+
+    Ok(serde_json::json!({
+        "room": next_room,
+        "rooms": rooms,
         "inviteCode": invite,
         "messages": messages,
     }))
@@ -1098,7 +1172,8 @@ async fn rotate_room_secret(
     state.storage.save_room(&room).map_err(|e| e.to_string())?;
     start_or_restart_signaling(&state, &app).await;
     let invite = encode_invite(&room).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({ "room": room, "inviteCode": invite }))
+    let rooms = state.storage.list_rooms().unwrap_or_default();
+    Ok(serde_json::json!({ "room": room, "rooms": rooms, "inviteCode": invite }))
 }
 
 #[tauri::command]
@@ -1148,6 +1223,8 @@ pub fn run() {
             save_profile,
             create_room,
             join_room_by_invite,
+            switch_room,
+            remove_room,
             get_invite_code,
             send_signal,
             upsert_known_peer,

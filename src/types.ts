@@ -187,6 +187,7 @@ export interface BootstrapState {
   appVersion: string;
   profile: UserProfile | null;
   room: RoomConfig | null;
+  rooms?: RoomConfig[];
   settings: AppSettings;
   inviteCode: string | null;
   localPeerId: string;

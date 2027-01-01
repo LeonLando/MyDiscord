@@ -19,12 +19,14 @@ import {
   Paperclip,
   Phone,
   PhoneOff,
+  Plus,
   Radio,
   RefreshCw,
   Search,
   Send,
   Settings,
   ShieldAlert,
+  Trash2,
   UserPlus,
   Volume2,
   X,
@@ -51,6 +53,23 @@ import { SettingsModal } from "./components/SettingsModal";
 import { ScreenStage, type StreamSourceItem } from "./components/ScreenStage";
 import { MessageItem } from "./components/MessageItem";
 import { NetworkMonitorModal } from "./components/NetworkMonitorModal";
+import { AddRoomModal } from "./components/AddRoomModal";
+
+function roomAvatarColor(roomId: string): string {
+  const palette = ["#5865F2", "#3BA55C", "#9B59B6", "#E67E22", "#1ABC9C", "#EB459E", "#3498DB", "#F47B67"];
+  let hash = 0;
+  for (let i = 0; i < roomId.length; i++) {
+    hash = (hash * 31 + roomId.charCodeAt(i)) >>> 0;
+  }
+  return palette[hash % palette.length];
+}
+
+function roomInitials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "M";
+  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+  return (words[0][0] + words[1][0]).toUpperCase();
+}
 
 function playBeep(freq = 540, duration = 0.08) {
   try {
@@ -73,6 +92,7 @@ export default function App() {
   const [localPeerId, setLocalPeerId] = useState("");
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [room, setRoom] = useState<RoomConfig | null>(null);
+  const [rooms, setRooms] = useState<RoomConfig[]>([]);
   const [inviteCode, setInviteCode] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -95,6 +115,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [addRoomOpen, setAddRoomOpen] = useState(false);
+  const [roomCtxMenu, setRoomCtxMenu] = useState<{ room: RoomConfig; x: number; y: number } | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [joinOtherCode, setJoinOtherCode] = useState("");
   const [volumePopover, setVolumePopover] = useState<{ peer: PeerStatus; x: number; y: number } | null>(null);
@@ -271,6 +293,7 @@ export default function App() {
         setLocalPeerId(st.localPeerId);
         setProfile(st.profile);
         setRoom(st.room);
+        setRooms(st.rooms && st.rooms.length > 0 ? st.rooms : st.room ? [st.room] : []);
         setInviteCode(st.inviteCode);
         setSettings(st.settings);
         setLocalUpdate(st.localUpdateArtifact);
@@ -395,11 +418,13 @@ export default function App() {
 
   // Handlers
   const handleCreateRoom = async (name: string, color: string, roomName: string) => {
+    if (rtc.inVoice) rtc.leaveVoice();
     const p = await invoke<UserProfile>("save_profile", { name, color });
     setProfile(p);
-    const res = await invoke<{ room: RoomConfig; inviteCode: string }>("create_room", { roomName });
+    const res = await invoke<{ room: RoomConfig; rooms?: RoomConfig[]; inviteCode: string }>("create_room", { roomName });
     rtc.resetForRoom();
     setRoom(res.room);
+    if (res.rooms) setRooms(res.rooms);
     setInviteCode(res.inviteCode);
     setMessages([]);
     setInviteModalOpen(true);
@@ -407,17 +432,63 @@ export default function App() {
   };
 
   const handleJoinRoom = async (name: string, color: string, code: string) => {
+    if (rtc.inVoice) rtc.leaveVoice();
     const p = await invoke<UserProfile>("save_profile", { name, color });
     setProfile(p);
-    const res = await invoke<{ room: RoomConfig; inviteCode: string; messages: ChatMessage[] }>(
+    const res = await invoke<{ room: RoomConfig; rooms?: RoomConfig[]; inviteCode: string; messages: ChatMessage[] }>(
       "join_room_by_invite",
       { inviteCode: code }
     );
     rtc.resetForRoom();
     setRoom(res.room);
+    if (res.rooms) setRooms(res.rooms);
     setInviteCode(res.inviteCode);
     setMessages(res.messages);
     pushToast(`Подключаемся к комнате «${res.room.roomName}»...`, "success");
+  };
+
+  const handleSwitchRoom = async (targetRoomId: string) => {
+    if (targetRoomId === room?.roomId) return;
+    try {
+      if (rtc.inVoice) rtc.leaveVoice();
+      const res = await invoke<{ room: RoomConfig; rooms: RoomConfig[]; inviteCode: string; messages: ChatMessage[] }>(
+        "switch_room",
+        { roomId: targetRoomId }
+      );
+      rtc.resetForRoom();
+      setRoom(res.room);
+      setRooms(res.rooms);
+      setInviteCode(res.inviteCode);
+      setMessages(res.messages);
+      setSearchQuery("");
+      setReplyTo(null);
+      pushToast(`Комната: «${res.room.roomName}»`, "info");
+    } catch (e) {
+      pushToast(`Не удалось переключить комнату: ${String(e)}`, "error");
+    }
+  };
+
+  const handleRemoveRoom = async (target: RoomConfig) => {
+    setRoomCtxMenu(null);
+    const ok = window.confirm(`Выйти из комнаты «${target.roomName}» и убрать её из списка слева?`);
+    if (!ok) return;
+    try {
+      if (target.roomId === room?.roomId && rtc.inVoice) rtc.leaveVoice();
+      const res = await invoke<{ room: RoomConfig | null; rooms: RoomConfig[]; inviteCode: string | null; messages: ChatMessage[] }>(
+        "remove_room",
+        { roomId: target.roomId }
+      );
+      if (target.roomId === room?.roomId) {
+        rtc.resetForRoom();
+        setRoom(res.room);
+        setInviteCode(res.inviteCode);
+        setMessages(res.messages);
+      }
+      setRooms(res.rooms);
+      pushToast(`Вы вышли из «${target.roomName}»`, "info");
+    } catch (e) {
+      pushToast(String(e), "error");
+    }
   };
 
   const handleSendMessage = async () => {
@@ -642,7 +713,13 @@ export default function App() {
   }
 
   return (
-    <div className="app-shell" onClick={() => volumePopover && setVolumePopover(null)}>
+    <div
+      className="app-shell"
+      onClick={() => {
+        if (volumePopover) setVolumePopover(null);
+        if (roomCtxMenu) setRoomCtxMenu(null);
+      }}
+    >
       {dragOver && (
         <div className="drop-overlay">
           <div className="drop-overlay-box">
@@ -661,6 +738,49 @@ export default function App() {
           onJoin={handleJoinRoom}
         />
       )}
+
+      {/* DISCORD-STYLE ROOM RAIL */}
+      <nav className="rooms-rail" aria-label="Комнаты">
+        {rooms.map((r) => {
+          const isActive = r.roomId === room?.roomId;
+          return (
+            <div key={r.roomId} className={`room-rail-wrap ${isActive ? "active" : ""}`}>
+              <span className="room-rail-pill" />
+              <button
+                className="room-rail-btn"
+                style={{ background: isActive ? roomAvatarColor(r.roomId) : undefined }}
+                title={`${r.roomName} (ПКМ — меню)`}
+                onClick={() => handleSwitchRoom(r.roomId)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setRoomCtxMenu({ room: r, x: e.clientX, y: e.clientY });
+                }}
+                onMouseEnter={(e) => {
+                  if (!isActive) e.currentTarget.style.background = roomAvatarColor(r.roomId);
+                }}
+                onMouseLeave={(e) => {
+                  if (!isActive) e.currentTarget.style.background = "";
+                }}
+              >
+                {roomInitials(r.roomName)}
+              </button>
+            </div>
+          );
+        })}
+
+        <div className="room-rail-sep" />
+
+        <div className="room-rail-wrap">
+          <button
+            className="room-rail-add"
+            title="Добавить или создать комнату"
+            onClick={() => setAddRoomOpen(true)}
+          >
+            <Plus size={22} />
+          </button>
+        </div>
+      </nav>
 
       {/* SIDEBAR */}
       <aside className="sidebar">
@@ -1366,6 +1486,9 @@ export default function App() {
               <div className="field">
                 <label>Код вашей комнаты (отправьте друзьям)</label>
                 <textarea className="textarea" readOnly value={inviteCode || "Создание кода..."} />
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  Друг нажимает зелёный <strong>«+»</strong> слева → <strong>«Войти по коду»</strong> и вставляет этот код.
+                </span>
                 <button className="btn btn-primary" onClick={handleCopyInvite}>
                   {copiedInvite ? <Check size={15} /> : <Copy size={15} />}
                   {copiedInvite ? "Скопировано!" : "Скопировать код"}
@@ -1447,6 +1570,9 @@ export default function App() {
             const res = await invoke<{ room: RoomConfig; inviteCode: string }>("rotate_room_secret");
             rtc.resetForRoom();
             setRoom(res.room);
+            setRooms((prev) =>
+              prev.map((r) => (r.roomId === res.room.roomId ? res.room : r))
+            );
             setInviteCode(res.inviteCode);
             await navigator.clipboard.writeText(res.inviteCode).catch(() => {});
             pushToast("Новый код комнаты создан и скопирован! Старые коды больше не работают.", "success");
@@ -1454,6 +1580,52 @@ export default function App() {
           peers={peers}
           onToast={pushToast}
           onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {/* Right-click context menu for room rail */}
+      {roomCtxMenu && (
+        <div
+          className="room-ctx-menu"
+          style={{
+            left: Math.min(window.innerWidth - 210, roomCtxMenu.x),
+            top: Math.min(window.innerHeight - 120, roomCtxMenu.y),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", padding: "4px 10px 6px", textTransform: "uppercase" }}>
+            {roomCtxMenu.room.roomName}
+          </div>
+          <button
+            className="room-ctx-item"
+            onClick={async () => {
+              const target = roomCtxMenu.room;
+              setRoomCtxMenu(null);
+              if (target.roomId !== room?.roomId) {
+                await handleSwitchRoom(target.roomId);
+              }
+              setInviteModalOpen(true);
+              invoke<string>("get_invite_code").then(setInviteCode).catch(() => {});
+            }}
+          >
+            <UserPlus size={14} /> Пригласить друзей
+          </button>
+          <button
+            className="room-ctx-item danger"
+            onClick={() => handleRemoveRoom(roomCtxMenu.room)}
+          >
+            <Trash2 size={14} /> Выйти из комнаты
+          </button>
+        </div>
+      )}
+
+      {/* Add / join room modal (+ button on left rail) */}
+      {addRoomOpen && profile && (
+        <AddRoomModal
+          initialTab="join"
+          onJoin={(code) => handleJoinRoom(profile.name, profile.color, code)}
+          onCreate={(name) => handleCreateRoom(profile.name, profile.color, name)}
+          onClose={() => setAddRoomOpen(false)}
         />
       )}
 

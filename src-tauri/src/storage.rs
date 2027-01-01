@@ -158,8 +158,51 @@ impl Storage {
         }
     }
 
+    pub fn list_rooms(&self) -> Result<Vec<RoomConfig>> {
+        let mut rooms: Vec<RoomConfig> = match self.get_kv("rooms")? {
+            Some(s) => serde_json::from_str(&s).unwrap_or_default(),
+            None => vec![],
+        };
+        if let Some(active) = self.get_room()? {
+            if !rooms.iter().any(|r| r.room_id == active.room_id) {
+                rooms.push(active);
+                let _ = self.set_kv("rooms", &serde_json::to_string(&rooms)?);
+            }
+        }
+        Ok(rooms)
+    }
+
+    pub fn upsert_room(&self, room: &RoomConfig) -> Result<Vec<RoomConfig>> {
+        let mut rooms: Vec<RoomConfig> = match self.get_kv("rooms")? {
+            Some(s) => serde_json::from_str(&s).unwrap_or_default(),
+            None => vec![],
+        };
+        if let Some(existing) = rooms.iter_mut().find(|r| r.room_id == room.room_id) {
+            *existing = room.clone();
+        } else {
+            rooms.push(room.clone());
+        }
+        self.set_kv("rooms", &serde_json::to_string(&rooms)?)?;
+        Ok(rooms)
+    }
+
+    pub fn remove_room_entry(&self, room_id: &str) -> Result<Vec<RoomConfig>> {
+        let mut rooms = self.list_rooms()?;
+        rooms.retain(|r| r.room_id != room_id);
+        self.set_kv("rooms", &serde_json::to_string(&rooms)?)?;
+        Ok(rooms)
+    }
+
+    pub fn clear_active_room(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM kv WHERE key = 'room'", [])?;
+        Ok(())
+    }
+
     pub fn save_room(&self, room: &RoomConfig) -> Result<()> {
-        self.set_kv("room", &serde_json::to_string(room)?)
+        self.set_kv("room", &serde_json::to_string(room)?)?;
+        let _ = self.upsert_room(room);
+        Ok(())
     }
 
     pub fn get_settings(&self) -> Result<AppSettings> {

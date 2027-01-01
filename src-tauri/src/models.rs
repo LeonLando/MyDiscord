@@ -267,6 +267,8 @@ pub struct BootstrapState {
     pub app_version: String,
     pub profile: Option<UserProfile>,
     pub room: Option<RoomConfig>,
+    #[serde(default)]
+    pub rooms: Vec<RoomConfig>,
     pub settings: AppSettings,
     pub invite_code: Option<String>,
     pub local_peer_id: String,
