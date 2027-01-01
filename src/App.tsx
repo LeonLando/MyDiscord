@@ -684,7 +684,7 @@ export default function App() {
               {(rtc.inVoice || voicePeers.length > 0) && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 8 }}>
                   {rtc.inVoice && profile && (
-                    <div className="peer-row">
+                    <div className={`peer-row ${rtc.localSpeaking ? "speaking" : ""}`}>
                       <div
                         className={`avatar sm ${rtc.localSpeaking ? "speaking" : ""}`}
                         style={{ background: profile.color }}
@@ -725,7 +725,7 @@ export default function App() {
                     return (
                       <div
                         key={p.peerId}
-                        className="peer-row"
+                        className={`peer-row ${speaking ? "speaking" : ""}`}
                         style={{ cursor: "pointer" }}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -938,7 +938,7 @@ export default function App() {
           </div>
           <div className="user-panel-actions">
             <button
-              className={`icon-btn ${rtc.muted ? "danger" : ""}`}
+              className={`icon-btn ${rtc.muted ? "danger" : rtc.localSpeaking ? "mic-speaking" : ""}`}
               onClick={rtc.toggleMute}
               title={rtc.muted ? "Включить микрофон" : "Выключить микрофон"}
             >

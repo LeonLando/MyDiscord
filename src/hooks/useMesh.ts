@@ -1390,15 +1390,19 @@ export function useMesh({
     };
   }, [inVoice, settings.inputMode, settings.pttKey, applyLocalAudioEnabled]);
 
-  // Speaking detector loop
+  // Speaking detector loop (with brief hold so green ring feels smooth like Discord)
   useEffect(() => {
     if (!inVoice) {
       setLocalSpeaking(false);
       return;
     }
+    let localHoldUntil = 0;
+    const peerHoldUntil: Record<string, number> = {};
     const id = window.setInterval(() => {
+      const now = Date.now();
       if (localAnalyserRef.current && !mutedRef.current && !deafenedRef.current) {
-        const { analyser } = localAnalyserRef.current;
+        const { ctx, analyser } = localAnalyserRef.current;
+        if (ctx.state === "suspended") ctx.resume().catch(() => {});
         const buf = new Uint8Array(analyser.frequencyBinCount);
         analyser.getByteTimeDomainData(buf);
         let sum = 0;
@@ -1407,11 +1411,12 @@ export function useMesh({
           sum += v * v;
         }
         const rms = Math.sqrt(sum / buf.length);
-        const speaking =
+        const active =
           settingsRef.current.inputMode === "ptt"
-            ? pttPressedRef.current && rms > 0.015
+            ? pttPressedRef.current && rms > 0.01
             : rms > settingsRef.current.vadThreshold;
-        setLocalSpeaking(speaking);
+        if (active) localHoldUntil = now + 220;
+        setLocalSpeaking(now < localHoldUntil);
       } else {
         setLocalSpeaking(false);
       }
@@ -1426,10 +1431,13 @@ export function useMesh({
           const v = (buf[i] - 128) / 128;
           sum += v * v;
         }
-        next[peerId] = Math.sqrt(sum / buf.length) > 0.035;
+        if (Math.sqrt(sum / buf.length) > 0.02) {
+          peerHoldUntil[peerId] = now + 220;
+        }
+        next[peerId] = now < (peerHoldUntil[peerId] || 0);
       }
       setSpeakingPeers(next);
-    }, 120);
+    }, 75);
     return () => window.clearInterval(id);
   }, [inVoice]);
 
@@ -1672,6 +1680,7 @@ export function useMesh({
       localAudioRef.current = stream;
 
       const ctx = new AudioContext();
+      ctx.resume().catch(() => {});
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
