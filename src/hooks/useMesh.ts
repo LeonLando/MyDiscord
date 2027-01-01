@@ -45,6 +45,7 @@ interface UseMeshOptions {
 
 interface PendingFileWaiter {
   transferId: string;
+  peerId: string;
   kind: "attachment" | "update";
   id: string;
   fileName: string;
@@ -444,10 +445,18 @@ export function useMesh({
             .catch(() => {});
         }
         audioEl.play().catch(() => {});
+        ctx.resume().catch(() => {});
         entry.audioCtx = ctx;
         entry.gainNode = gain;
         entry.analyser = analyser;
         entry.audioEl = audioEl;
+      } else {
+        // Rejoin after leaveVoice: rebind fresh live track source into the existing AudioContext & GainNode
+        entry.audioCtx.resume().catch(() => {});
+        if (entry.gainNode) {
+          const src = entry.audioCtx.createMediaStreamSource(stream);
+          src.connect(entry.gainNode);
+        }
       }
     } catch {
       const audioEl = new Audio();
@@ -513,7 +522,19 @@ export function useMesh({
   const wireFilesDc = useCallback(
     (entry: PeerConnEntry, dc: RTCDataChannel) => {
       entry.filesDc = dc;
-      dc.onmessage = async (ev) => {
+      // Strict FIFO queue so file_meta -> file_chunk(1..N) -> file_done never race in WebView2!
+      let queue: Promise<void> = Promise.resolve();
+
+      dc.onclose = () => {
+        for (const [tid, w] of fileWaitersRef.current.entries()) {
+          if (w.peerId === entry.peerId) {
+            fileWaitersRef.current.delete(tid);
+            w.reject(new Error("Соединение с другом прервалось"));
+          }
+        }
+      };
+
+      dc.onmessage = (ev) => {
         let msg: any;
         try {
           msg = JSON.parse(String(ev.data));
@@ -524,68 +545,70 @@ export function useMesh({
           handleFileRequest(entry, msg);
           return;
         }
-        const waiter = fileWaitersRef.current.get(msg.transferId);
-        if (!waiter) return;
+        queue = queue.then(async () => {
+          const waiter = fileWaitersRef.current.get(msg.transferId);
+          if (!waiter) return;
 
-        if (msg.type === "file_meta") {
-          waiter.fileName = msg.fileName;
-          waiter.fileSize = msg.fileSize;
-          waiter.expectedSha = msg.sha256 || waiter.expectedSha;
-          try {
-            await invoke("begin_incoming_file", {
-              transferId: waiter.transferId,
-              fileName: waiter.fileName,
-              fileSize: waiter.fileSize,
-              sha256: waiter.expectedSha,
-              isUpdate: waiter.kind === "update",
-              version: waiter.version,
-              notes: waiter.notes,
-            });
-          } catch (e) {
-            fileWaitersRef.current.delete(msg.transferId);
-            waiter.reject(new Error(String(e)));
-          }
-        } else if (msg.type === "file_chunk") {
-          try {
-            await invoke("append_incoming_file_chunk", {
-              transferId: waiter.transferId,
-              dataBase64: msg.data,
-            });
-            const approxBytes = Math.floor((msg.data.length * 3) / 4);
-            waiter.received += approxBytes;
-            const pct =
-              waiter.fileSize > 0
-                ? Math.min(99, (waiter.received / waiter.fileSize) * 100)
-                : 50;
-            if (waiter.kind === "update") {
-              callbacksRef.current.onUpdateProgress(pct);
-            } else {
-              callbacksRef.current.onFileProgress(waiter.id, pct);
+          if (msg.type === "file_meta") {
+            waiter.fileName = msg.fileName;
+            waiter.fileSize = msg.fileSize;
+            waiter.expectedSha = msg.sha256 || waiter.expectedSha;
+            try {
+              await invoke("begin_incoming_file", {
+                transferId: waiter.transferId,
+                fileName: waiter.fileName,
+                fileSize: waiter.fileSize,
+                sha256: waiter.expectedSha,
+                isUpdate: waiter.kind === "update",
+                version: waiter.version,
+                notes: waiter.notes,
+              });
+            } catch (e) {
+              fileWaitersRef.current.delete(msg.transferId);
+              waiter.reject(new Error(String(e)));
             }
-          } catch (e) {
-            fileWaitersRef.current.delete(msg.transferId);
-            waiter.reject(new Error(String(e)));
-          }
-        } else if (msg.type === "file_done") {
-          fileWaitersRef.current.delete(msg.transferId);
-          try {
-            const path = await invoke<string>("finish_incoming_file", {
-              transferId: waiter.transferId,
-              attachmentId: waiter.kind === "attachment" ? waiter.id : null,
-            });
-            if (waiter.kind === "update") {
-              callbacksRef.current.onUpdateProgress(100);
-            } else {
-              callbacksRef.current.onFileProgress(waiter.id, 100);
+          } else if (msg.type === "file_chunk") {
+            try {
+              await invoke("append_incoming_file_chunk", {
+                transferId: waiter.transferId,
+                dataBase64: msg.data,
+              });
+              const approxBytes = Math.floor((msg.data.length * 3) / 4);
+              waiter.received += approxBytes;
+              const pct =
+                waiter.fileSize > 0
+                  ? Math.min(99, (waiter.received / waiter.fileSize) * 100)
+                  : 50;
+              if (waiter.kind === "update") {
+                callbacksRef.current.onUpdateProgress(pct);
+              } else {
+                callbacksRef.current.onFileProgress(waiter.id, pct);
+              }
+            } catch (e) {
+              fileWaitersRef.current.delete(msg.transferId);
+              waiter.reject(new Error(String(e)));
             }
-            waiter.resolve(path);
-          } catch (e) {
-            waiter.reject(new Error(String(e)));
+          } else if (msg.type === "file_done") {
+            fileWaitersRef.current.delete(msg.transferId);
+            try {
+              const path = await invoke<string>("finish_incoming_file", {
+                transferId: waiter.transferId,
+                attachmentId: waiter.kind === "attachment" ? waiter.id : null,
+              });
+              if (waiter.kind === "update") {
+                callbacksRef.current.onUpdateProgress(100);
+              } else {
+                callbacksRef.current.onFileProgress(waiter.id, 100);
+              }
+              waiter.resolve(path);
+            } catch (e) {
+              waiter.reject(new Error(String(e)));
+            }
+          } else if (msg.type === "file_err") {
+            fileWaitersRef.current.delete(msg.transferId);
+            waiter.reject(new Error(msg.error || "Ошибка передачи файла"));
           }
-        } else if (msg.type === "file_err") {
-          fileWaitersRef.current.delete(msg.transferId);
-          waiter.reject(new Error(msg.error || "Ошибка передачи файла"));
-        }
+        });
       };
     },
     [handleFileRequest]
@@ -687,11 +710,15 @@ export function useMesh({
             "get_sync_bundle",
             { knownIds: msg.knownIds || [] }
           ).catch(() => ({ messages: [], reactions: [] }));
-          if (bundle.messages.length > 0 || bundle.reactions.length > 0) {
+          // Send in small chunks so sync never hits WebRTC SCTP single-message limits
+          for (const m of bundle.messages) {
+            sendOverChatDc(entry, { type: "sync_res", messages: [m], reactions: [] });
+          }
+          for (let i = 0; i < bundle.reactions.length; i += 40) {
             sendOverChatDc(entry, {
               type: "sync_res",
-              messages: bundle.messages,
-              reactions: bundle.reactions,
+              messages: [],
+              reactions: bundle.reactions.slice(i, i + 40),
             });
           }
         } else if (msg.type === "sync_res") {
@@ -851,8 +878,14 @@ export function useMesh({
               [peerId]: new MediaStream(entry.remoteScreenStream.getTracks()),
             }));
           } else {
+            // Replace ended tracks on voice rejoin so Chromium always plays the active mic track
+            for (const old of entry.remoteAudioStream.getAudioTracks()) {
+              if (old.readyState === "ended" || old.id !== track.id) {
+                entry.remoteAudioStream.removeTrack(old);
+              }
+            }
             entry.remoteAudioStream.addTrack(track);
-            attachRemoteAudio(peerId, entry, entry.remoteAudioStream);
+            attachRemoteAudio(peerId, entry, new MediaStream([track]));
           }
         } else if (track.kind === "video") {
           entry.remoteScreenStream = ev.streams[0] || new MediaStream([track]);
@@ -995,7 +1028,10 @@ export function useMesh({
           };
           pendingRef.current.set(fromId, { req, remoteMeta: meta });
           setPendingRequests(Array.from(pendingRef.current.values()).map((v) => v.req));
-          await sendSignalSafe(fromId, "waiting_approval", { name: profileRef.current?.name || "" });
+          await sendSignalSafe(fromId, "waiting_approval", {
+            name: profileRef.current?.name || "Владелец комнаты",
+            color: profileRef.current?.color || "#5865F2",
+          });
           return;
         }
 
@@ -1033,14 +1069,30 @@ export function useMesh({
           await initiateBundledOffer(fromId, name, color);
         }
       } else if (env.kind === "waiting_approval") {
-        const known = knownPeersRef.current.get(fromId);
-        if (known) {
-          knownPeersRef.current.set(fromId, {
-            ...known,
-            connectionKind: "waiting_approval",
-          });
-          syncPeersUI();
-        }
+        const existing = knownPeersRef.current.get(fromId);
+        const meta = env.payload || {};
+        knownPeersRef.current.set(fromId, {
+          ...(existing || {
+            peerId: fromId,
+            rttMs: null,
+            isCoordinator: false,
+            inVoice: false,
+            muted: false,
+            deafened: false,
+            screenSharing: false,
+            appVersion: "",
+            hasUpdateVersion: null,
+            joinedAt: Date.now(),
+            relayUrl: null,
+            directAddrs: [],
+          }),
+          name: meta.name || existing?.name || "Комната",
+          color: meta.color || existing?.color || "#5865F2",
+          connected: false,
+          connectionKind: "waiting_approval",
+          lastSeenAt: Date.now(),
+        });
+        syncPeersUI();
       } else if (env.kind === "approval_rejected") {
         callbacksRef.current.onToast("Владелец комнаты отклонил ваш запрос на вход", "warn");
       } else if (env.kind === "rtc_offer" && env.payload?.description) {
@@ -1060,7 +1112,10 @@ export function useMesh({
           };
           pendingRef.current.set(fromId, { req, remoteMeta: meta });
           setPendingRequests(Array.from(pendingRef.current.values()).map((v) => v.req));
-          await sendSignalSafe(fromId, "waiting_approval", { name: profileRef.current?.name || "" });
+          await sendSignalSafe(fromId, "waiting_approval", {
+            name: profileRef.current?.name || "Владелец комнаты",
+            color: profileRef.current?.color || "#5865F2",
+          });
           return;
         }
         await invoke("upsert_known_peer", { peerId: fromId, name, color }).catch(() => {});
@@ -1110,6 +1165,14 @@ export function useMesh({
     sendSignalSafe,
     syncPeersUI,
   ]);
+
+  // Ensure announce always fires once both roomId/profile and signaling are ready (no join race!)
+  useEffect(() => {
+    if (signalingOnline && roomId && profile?.id && announcedRoomRef.current !== roomId) {
+      announcedRoomRef.current = roomId;
+      sendAnnounce(null, "announce");
+    }
+  }, [signalingOnline, roomId, profile?.id, sendAnnounce]);
 
   // Ping loop over direct WebRTC DataChannel (zero ntfy traffic!)
   useEffect(() => {
@@ -1307,6 +1370,27 @@ export function useMesh({
           name: item.req.name,
           color: item.req.color,
         }).catch(() => {});
+        knownPeersRef.current.set(peerId, {
+          ...(knownPeersRef.current.get(peerId) || ({} as PeerStatus)),
+          peerId,
+          name: item.req.name,
+          color: item.req.color,
+          connected: false,
+          connectionKind: "reconnecting",
+          rttMs: null,
+          isCoordinator: false,
+          inVoice: !!item.remoteMeta?.inVoice,
+          muted: !!item.remoteMeta?.muted,
+          deafened: !!item.remoteMeta?.deafened,
+          screenSharing: !!item.remoteMeta?.screenSharing,
+          appVersion: item.remoteMeta?.appVersion || "",
+          hasUpdateVersion: item.remoteMeta?.updateOffer?.version || null,
+          joinedAt: item.remoteMeta?.joinedAt || Date.now(),
+          lastSeenAt: Date.now(),
+          relayUrl: null,
+          directAddrs: [],
+        });
+        syncPeersUI();
         await sendAnnounce(peerId, "announce_ack");
         if (localPeerIdRef.current < peerId) {
           // Give friend a moment to process announce_ack and mark us trusted before rtc_offer arrives
@@ -1321,7 +1405,7 @@ export function useMesh({
         await sendSignalSafe(peerId, "approval_rejected", {});
       }
     },
-    [destroyPeerEntry, initiateBundledOffer, sendAnnounce, sendSignalSafe]
+    [destroyPeerEntry, initiateBundledOffer, sendAnnounce, sendSignalSafe, syncPeersUI]
   );
 
   const disconnectPeer = useCallback(
@@ -1352,6 +1436,7 @@ export function useMesh({
       return new Promise((resolve, reject) => {
         fileWaitersRef.current.set(transferId, {
           transferId,
+          peerId,
           kind,
           id,
           fileName,

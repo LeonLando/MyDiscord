@@ -423,3 +423,80 @@ impl SignalingClient {
         self.shutdown.store(true, Ordering::Relaxed);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_room(secret: &str) -> RoomConfig {
+        RoomConfig {
+            room_id: "room-test-123".to_string(),
+            room_name: "Тестовая комната".to_string(),
+            secret: secret.to_string(),
+            bootstrap_peers: vec![],
+            custom_relay_url: None,
+            created_at: 1700000000000,
+        }
+    }
+
+    #[test]
+    fn invite_roundtrip_v2_and_legacy_v1() {
+        let room = sample_room("abcdef1234567890abcdef1234567890");
+        let code_v2 = encode_invite(&room).unwrap();
+        assert!(code_v2.starts_with("MYDC2:"));
+        let decoded_v2 = decode_invite(&code_v2).unwrap();
+        assert_eq!(decoded_v2.room_id, room.room_id);
+        assert_eq!(decoded_v2.room_name, room.room_name);
+        assert_eq!(decoded_v2.secret, room.secret);
+
+        let code_v1 = code_v2.replacen("MYDC2:", "MYDC1:", 1);
+        let decoded_v1 = decode_invite(&code_v1).unwrap();
+        assert_eq!(decoded_v1.room_id, room.room_id);
+        assert_eq!(decoded_v1.secret, room.secret);
+
+        assert!(decode_invite("INVALID:123").is_err());
+    }
+
+    #[test]
+    fn topic_changes_on_secret_rotation() {
+        let r1 = sample_room("secret_one_123456");
+        let r2 = sample_room("secret_two_654321");
+        let t1 = derive_room_topic(&r1);
+        let t1b = derive_room_topic(&r1);
+        let t2 = derive_room_topic(&r2);
+        assert_eq!(t1, t1b);
+        assert_ne!(t1, t2);
+        assert!(t1.starts_with("mydc_"));
+    }
+
+    #[test]
+    fn aes_gcm_gzip_roundtrip_and_wrong_key_rejection() {
+        let r1 = sample_room("secret_one_123456");
+        let r2 = sample_room("secret_two_654321");
+        let k1 = derive_room_key(&r1);
+        let k2 = derive_room_key(&r2);
+
+        let mut sdp = String::from("v=0\r\no=- 123 2 IN IP4 127.0.0.1\r\ns=-\r\n");
+        for i in 0..15 {
+            sdp.push_str(&format!(
+                "a=candidate:{i} 1 udp 2122260223 192.168.1.{i} {p} typ host generation 0\r\n",
+                p = 50000 + i
+            ));
+        }
+        let plain = format!("{{\"kind\":\"rtc_offer\",\"text\":\"привет друзья\",\"sdp\":\"{}\"}}", sdp.replace("\r\n", "\\r\\n"));
+        let enc = encrypt_payload(&k1, plain.as_bytes()).unwrap();
+        assert!(enc.starts_with("E2:"));
+        assert!(enc.len() < 4000, "Frame too large: {}", enc.len());
+
+        let dec = decrypt_payload(&k1, &enc).unwrap();
+        assert_eq!(String::from_utf8(dec).unwrap(), plain);
+
+        // Stranger with another room key cannot decrypt
+        assert!(decrypt_payload(&k2, &enc).is_err());
+        // Tampered frame cannot decrypt
+        let mut bad = enc.clone();
+        bad.pop();
+        bad.push(if enc.ends_with('A') { 'B' } else { 'A' });
+        assert!(decrypt_payload(&k1, &bad).is_err());
+    }
+}
