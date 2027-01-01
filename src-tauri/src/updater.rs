@@ -316,9 +316,11 @@ pub fn launch_installer_and_exit(installer_path: &Path) -> Result<()> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         // NSIS /S installs silently and exits without relaunching the app.
-        // Spawn a detached hidden cmd helper that waits for the installer to finish,
-        // then relaunches the freshly installed MyDiscord executable automatically.
-        let installer = installer_path.to_string_lossy().replace('"', "");
+        // Use PowerShell -EncodedCommand (UTF-16LE base64) so there is zero cmd.exe quote-escaping
+        // bug (fixes: Windows не удается найти "\\") and works with spaces/Cyrillic in paths.
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        let installer = installer_path.to_string_lossy().to_string();
         let fallback_exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -328,14 +330,29 @@ pub fn launch_installer_and_exit(installer_path: &Path) -> Result<()> {
             .filter(|p| p.exists())
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or(fallback_exe);
+        let relaunch_target = installed_exe;
 
-        let relaunch_target = installed_exe.replace('"', "");
-        let script = format!(
-            "timeout /t 1 /nobreak >nul & start /wait \"\" \"{installer}\" /S & timeout /t 1 /nobreak >nul & start \"\" \"{relaunch_target}\""
+        let ps_escape = |s: &str| s.replace('\'', "''");
+        let ps_script = format!(
+            "Start-Sleep -Seconds 1; Start-Process -FilePath '{}' -ArgumentList '/S' -Wait; Start-Sleep -Seconds 1; Start-Process -FilePath '{}'",
+            ps_escape(&installer),
+            ps_escape(&relaunch_target)
         );
+        let utf16: Vec<u8> = ps_script
+            .encode_utf16()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        let encoded = STANDARD.encode(&utf16);
 
-        std::process::Command::new("cmd.exe")
-            .args(["/C", &script])
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .context("Не удалось запустить установщик")?;

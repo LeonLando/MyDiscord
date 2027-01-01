@@ -211,19 +211,22 @@ export function SettingsModal({
       if (draft.micDeviceId) constraints.deviceId = { ideal: draft.micDeviceId };
       const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
       const ctx = new AudioContext();
+      ctx.resume().catch(() => {});
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       src.connect(analyser);
       const data = new Uint8Array(analyser.frequencyBinCount);
       const loop = () => {
+        if (ctx.state === "suspended") ctx.resume().catch(() => {});
         analyser.getByteTimeDomainData(data);
         let sum = 0;
         for (let i = 0; i < data.length; i++) {
           const v = (data[i] - 128) / 128;
           sum += v * v;
         }
-        setMicLevel(Math.min(1, Math.sqrt(sum / data.length) * 2.6));
+        // Store raw RMS so the bar and threshold line match 1-to-1 with voice detection
+        setMicLevel(Math.sqrt(sum / data.length));
         if (micTestRef.current) {
           micTestRef.current.raf = requestAnimationFrame(loop);
         }
@@ -439,16 +442,30 @@ export function SettingsModal({
                     </button>
                   </div>
                   <div className="mic-meter">
-                    <div className="mic-meter-fill" style={{ width: `${Math.round(micLevel * 100)}%` }} />
-                    <div className="mic-threshold-mark" style={{ left: `${Math.min(98, Math.round(draft.vadThreshold * 260))}%` }} />
+                    <div
+                      className="mic-meter-fill"
+                      style={{
+                        width: `${Math.min(100, Math.round(micLevel * 600))}%`,
+                        background: micLevel > draft.vadThreshold ? "var(--green)" : "#5865f2",
+                      }}
+                    />
+                    <div
+                      className="mic-threshold-mark"
+                      style={{ left: `${Math.min(98, Math.round(draft.vadThreshold * 600))}%` }}
+                    />
                   </div>
                   <div className="field" style={{ gap: 4 }}>
-                    <label style={{ fontSize: 11 }}>Порог срабатывания голоса (индикатор зелёного кружка)</label>
+                    <label style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
+                      <span>Порог срабатывания голоса (индикатор зелёного кружка)</span>
+                      <span style={{ color: micLevel > draft.vadThreshold ? "var(--green)" : "var(--text-muted)" }}>
+                        {testingMic ? `уровень ${micLevel.toFixed(3)} · ` : ""}порог {draft.vadThreshold.toFixed(3)}
+                      </span>
+                    </label>
                     <input
                       type="range"
-                      min={0.01}
-                      max={0.25}
-                      step={0.005}
+                      min={0.001}
+                      max={0.15}
+                      step={0.001}
                       value={draft.vadThreshold}
                       onChange={(e) => setDraft({ ...draft, vadThreshold: parseFloat(e.target.value) })}
                       style={{ accentColor: "#5865f2" }}
