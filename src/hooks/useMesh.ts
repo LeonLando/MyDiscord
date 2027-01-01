@@ -388,6 +388,7 @@ export function useMesh({
       if (entry.audioEl) {
         entry.audioEl.pause();
         entry.audioEl.srcObject = null;
+        entry.audioEl.remove();
       }
       if (entry.audioCtx) {
         entry.audioCtx.close().catch(() => {});
@@ -420,53 +421,56 @@ export function useMesh({
   );
 
   const attachRemoteAudio = useCallback((peerId: string, entry: PeerConnEntry, stream: MediaStream) => {
+    const vol = settingsRef.current.peerVolumes[peerId] ?? 1.0;
+    const deaf = deafenedRef.current;
+
+    // IMPORTANT (Chromium/WebView2 bug #933677):
+    // A remote WebRTC MediaStream produces silence inside WebAudio unless it is also attached
+    // to a live <audio> DOM element. Play directly via <audio> (0-100%) for rock-solid voice,
+    // and only route through GainNode (to ctx.destination) when boosted above 100%.
+    if (!entry.audioEl) {
+      const audioEl = document.createElement("audio");
+      audioEl.autoplay = true;
+      (audioEl as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+      audioEl.style.display = "none";
+      document.body.appendChild(audioEl);
+      entry.audioEl = audioEl;
+    }
+    const audioEl = entry.audioEl;
+    audioEl.srcObject = stream;
+    audioEl.muted = deaf || vol > 1.0;
+    audioEl.volume = Math.min(1, Math.max(0, vol));
+    const sinkId = settingsRef.current.speakerDeviceId;
+    if (sinkId && "setSinkId" in audioEl) {
+      (audioEl as unknown as { setSinkId: (id: string) => Promise<void> })
+        .setSinkId(sinkId)
+        .catch(() => {});
+    }
+    audioEl.play().catch((err) => {
+      netLog(`Не удалось запустить воспроизведение голоса (${entry.name}): ${String(err)}`);
+    });
+
+    // Separate WebAudio chain purely for speaking ring (AnalyserNode) + optional >100% boost
     try {
       if (!entry.audioCtx) {
         const ctx = new AudioContext();
-        const src = ctx.createMediaStreamSource(stream);
-        const gain = ctx.createGain();
+        const boostGain = ctx.createGain();
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
-        const dest = ctx.createMediaStreamDestination();
-        src.connect(gain);
-        gain.connect(analyser);
-        gain.connect(dest);
-
-        const vol = settingsRef.current.peerVolumes[peerId] ?? 1.0;
-        gain.gain.value = deafenedRef.current ? 0 : vol;
-
-        const audioEl = new Audio();
-        audioEl.autoplay = true;
-        audioEl.srcObject = dest.stream;
-        const sinkId = settingsRef.current.speakerDeviceId;
-        if (sinkId && "setSinkId" in audioEl) {
-          (audioEl as unknown as { setSinkId: (id: string) => Promise<void> })
-            .setSinkId(sinkId)
-            .catch(() => {});
-        }
-        audioEl.play().catch(() => {});
-        ctx.resume().catch(() => {});
+        boostGain.gain.value = !deaf && vol > 1.0 ? vol : 0;
+        boostGain.connect(ctx.destination);
         entry.audioCtx = ctx;
-        entry.gainNode = gain;
+        entry.gainNode = boostGain;
         entry.analyser = analyser;
-        entry.audioEl = audioEl;
-      } else {
-        // Rejoin after leaveVoice: rebind fresh live track source into the existing AudioContext & GainNode
-        entry.audioCtx.resume().catch(() => {});
-        if (entry.gainNode) {
-          const src = entry.audioCtx.createMediaStreamSource(stream);
-          src.connect(entry.gainNode);
-        }
       }
-    } catch {
-      const audioEl = new Audio();
-      audioEl.autoplay = true;
-      audioEl.srcObject = stream;
-      audioEl.muted = deafenedRef.current;
-      audioEl.volume = Math.min(1, settingsRef.current.peerVolumes[peerId] ?? 1.0);
-      audioEl.play().catch(() => {});
-      entry.audioEl = audioEl;
-    }
+      entry.audioCtx.resume().catch(() => {});
+      const src = entry.audioCtx.createMediaStreamSource(stream);
+      if (entry.analyser) src.connect(entry.analyser);
+      if (entry.gainNode) {
+        entry.gainNode.gain.value = !deaf && vol > 1.0 ? vol : 0;
+        src.connect(entry.gainNode);
+      }
+    } catch {}
   }, []);
 
   // File sender handler over WebRTC DataChannel("files")
@@ -774,6 +778,7 @@ export function useMesh({
           await pc.setLocalDescription();
           if (entry.chatDc?.readyState === "open") {
             sendOverChatDc(entry, { type: "rtc_desc", description: pc.localDescription });
+            netLog(`Отправлен SDP answer (голос/экран) → ${entry.name}`);
           } else {
             await waitForIceGather(pc, 1800);
             await sendSignalSafe(entry.peerId, "rtc_answer", {
@@ -860,7 +865,9 @@ export function useMesh({
           entry.makingOffer = true;
           await pc.setLocalDescription();
           sendOverChatDc(entry, { type: "rtc_desc", description: pc.localDescription });
-        } catch {
+          netLog(`Отправлен SDP offer (голос/экран) → ${entry.name}`);
+        } catch (e) {
+          netLog(`Ошибка ренегоциации с ${entry.name}: ${String(e)}`);
         } finally {
           entry.makingOffer = false;
         }
@@ -868,6 +875,7 @@ export function useMesh({
 
       pc.ontrack = (ev) => {
         const track = ev.track;
+        netLog(`Получен ${track.kind}-трек от ${entry.name}`);
         if (track.kind === "audio") {
           const incomingStream = ev.streams[0];
           const isScreenAudio = incomingStream && incomingStream.getVideoTracks().length > 0;
@@ -1187,20 +1195,21 @@ export function useMesh({
     return () => window.clearInterval(id);
   }, []);
 
-  // Apply per-peer volume and deafen live
+  // Apply per-peer volume and deafen live (0-100% direct <audio>, >100% boost via GainNode)
   useEffect(() => {
     for (const [peerId, entry] of entriesRef.current.entries()) {
       const vol = settings.peerVolumes[peerId] ?? 1.0;
-      if (entry.gainNode) {
-        entry.gainNode.gain.value = deafened ? 0 : vol;
-      } else if (entry.audioEl) {
-        entry.audioEl.muted = deafened;
-        entry.audioEl.volume = Math.min(1, vol);
+      if (entry.audioEl) {
+        entry.audioEl.muted = deafened || vol > 1.0;
+        entry.audioEl.volume = Math.min(1, Math.max(0, vol));
+        if (settings.speakerDeviceId && "setSinkId" in entry.audioEl) {
+          (entry.audioEl as unknown as { setSinkId: (id: string) => Promise<void> })
+            .setSinkId(settings.speakerDeviceId)
+            .catch(() => {});
+        }
       }
-      if (entry.audioEl && settings.speakerDeviceId && "setSinkId" in entry.audioEl) {
-        (entry.audioEl as unknown as { setSinkId: (id: string) => Promise<void> })
-          .setSinkId(settings.speakerDeviceId)
-          .catch(() => {});
+      if (entry.gainNode) {
+        entry.gainNode.gain.value = !deafened && vol > 1.0 ? vol : 0;
       }
     }
   }, [settings.peerVolumes, settings.speakerDeviceId, deafened]);
@@ -1521,6 +1530,7 @@ export function useMesh({
       applyLocalAudioEnabled();
 
       // Add mic track to all already-open peer connections (renegotiates over DataChannel!)
+      netLog(`Вход в голос (микрофон: ${stream.getAudioTracks()[0]?.label || "default"})`);
       for (const entry of entriesRef.current.values()) {
         for (const track of stream.getAudioTracks()) {
           entry.pc.addTrack(track, stream);
