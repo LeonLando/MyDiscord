@@ -11,6 +11,13 @@ import type {
   UserProfile,
 } from "../types";
 import type { PeerTrafficSnapshot, RoomTrafficSnapshot } from "../components/NetworkMonitorModal";
+import {
+  audioConstraintsForMode,
+  createVoicePipeline,
+  resolveNoiseMode,
+  tuneOpusSdp,
+  type VoicePipeline,
+} from "../lib/voicePipeline";
 
 export interface StreamStats {
   width: number;
@@ -78,6 +85,8 @@ interface PeerConnEntry {
   remoteScreenStream: MediaStream;
   iceRestartTimer?: number;
   lastVoiceRenegAt?: number;
+  lastAudioBytesSent?: number;
+  lastAudioSentActiveAt?: number;
   pingSentAt?: number;
   offerId?: string;
   offerStartedAt?: number;
@@ -171,6 +180,12 @@ function summarizeAudioDir(pc: RTCPeerConnection): string {
   return dirs.length > 0 ? dirs.join(",") : "none";
 }
 
+function tuneDesc(desc: RTCSessionDescription | RTCSessionDescriptionInit | null): RTCSessionDescriptionInit | null {
+  if (!desc) return null;
+  const sdp = tuneOpusSdp(desc.sdp);
+  return { type: desc.type, sdp };
+}
+
 function netLog(msg: string) {
   invoke("log_network_event", { message: msg }).catch(() => {});
 }
@@ -198,6 +213,8 @@ export function useMesh({
   const [deafened, setDeafened] = useState(false);
   const [screenSharing, setScreenSharing] = useState(false);
   const [localSpeaking, setLocalSpeaking] = useState(false);
+  const [localGateOpen, setLocalGateOpen] = useState(false);
+  const [localSendingRtp, setLocalSendingRtp] = useState(false);
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [remoteScreens, setRemoteScreens] = useState<Record<string, MediaStream>>({});
   const [speakingPeers, setSpeakingPeers] = useState<Record<string, boolean>>({});
@@ -213,8 +230,9 @@ export function useMesh({
   const localAudioRef = useRef<MediaStream | null>(null);
   const localRawAudioRef = useRef<MediaStream | null>(null);
   const localScreenRef = useRef<MediaStream | null>(null);
-  const localAnalyserRef = useRef<{ ctx: AudioContext; analyser: AnalyserNode } | null>(null);
-  const localMicGainRef = useRef<GainNode | null>(null);
+  const voicePipelineRef = useRef<VoicePipeline | null>(null);
+  const localGateOpenRef = useRef<boolean>(false);
+  const localSendingRtpRef = useRef<boolean>(false);
   const localMicLevelRef = useRef<number>(0);
   const pttPressedRef = useRef(false);
   const prevBytesRef = useRef<Map<string, { bytes: number; ts: number }>>(new Map());
@@ -686,14 +704,18 @@ export function useMesh({
                 t.currentDirection !== "sendrecv" &&
                 t.currentDirection !== "sendonly"
             );
-          if (needsAudioReneg) {
+          if (needsAudioReneg && !entry.makingOffer) {
+            entry.makingOffer = true;
             entry.pc
               .setLocalDescription()
               .then(() => {
-                sendOverChatDc(entry, { type: "rtc_desc", description: entry.pc.localDescription });
+                sendOverChatDc(entry, { type: "rtc_desc", description: tuneDesc(entry.pc.localDescription) });
                 netLog(`Отправлен SDP offer (догон голоса) → ${entry.name}`);
               })
-              .catch(() => {});
+              .catch(() => {})
+              .finally(() => {
+                entry.makingOffer = false;
+              });
           }
         }
         try {
@@ -855,14 +877,18 @@ export function useMesh({
                       t.sender.track?.kind === "audio" &&
                       (t.currentDirection === "sendrecv" || t.currentDirection === "sendonly")
                   );
-                if (!audioOk) {
+                if (!audioOk && !entry.makingOffer) {
+                  entry.makingOffer = true;
                   entry.pc
                     .setLocalDescription()
                     .then(() => {
-                      sendOverChatDc(entry, { type: "rtc_desc", description: entry.pc.localDescription });
+                      sendOverChatDc(entry, { type: "rtc_desc", description: tuneDesc(entry.pc.localDescription) });
                       netLog(`Повтор SDP offer после коллизии → ${entry.name}`);
                     })
-                    .catch(() => {});
+                    .catch(() => {})
+                    .finally(() => {
+                      entry.makingOffer = false;
+                    });
                 }
               }
             }, 600);
@@ -877,12 +903,12 @@ export function useMesh({
         if (desc.type === "offer") {
           await pc.setLocalDescription();
           if (entry.chatDc?.readyState === "open") {
-            sendOverChatDc(entry, { type: "rtc_desc", description: pc.localDescription });
+            sendOverChatDc(entry, { type: "rtc_desc", description: tuneDesc(pc.localDescription) });
             netLog(`Отправлен SDP answer (голос/экран) → ${entry.name} (dir=${summarizeAudioDir(pc)})`);
           } else {
             await waitForIceGather(pc, 1800);
             await sendSignalSafe(entry.peerId, "rtc_answer", {
-              description: pc.localDescription,
+              description: tuneDesc(pc.localDescription),
             });
           }
         }
@@ -972,7 +998,7 @@ export function useMesh({
         try {
           entry.makingOffer = true;
           await pc.setLocalDescription();
-          sendOverChatDc(entry, { type: "rtc_desc", description: pc.localDescription });
+          sendOverChatDc(entry, { type: "rtc_desc", description: tuneDesc(pc.localDescription) });
           netLog(`Отправлен SDP offer (голос/экран) → ${entry.name}`);
         } catch (e) {
           netLog(`Ошибка ренегоциации с ${entry.name}: ${String(e)}`);
@@ -1146,7 +1172,7 @@ export function useMesh({
         netLog(`Отправлен WebRTC Offer → ${name} (${candSum})`);
         await sendSignalSafe(peerId, "rtc_offer", {
           offerId,
-          description: entry.pc.localDescription,
+          description: tuneDesc(entry.pc.localDescription),
           meta: myHelloPayload(),
         });
       } catch (e) {
@@ -1324,7 +1350,7 @@ export function useMesh({
           netLog(`Отправлен WebRTC Answer → ${name} (${candSum})`);
           await sendSignalSafe(fromId, "rtc_answer", {
             offerId: incomingOfferId,
-            description: entry.pc.localDescription,
+            description: tuneDesc(entry.pc.localDescription),
             meta: myHelloPayload(),
           });
         } catch (e) {
@@ -1419,12 +1445,18 @@ export function useMesh({
   }, [muted, deafened, settings.inputMode, applyLocalAudioEnabled]);
 
   useEffect(() => {
-    if (localMicGainRef.current) {
-      localMicGainRef.current.gain.value = Math.min(4, Math.max(0.5, settings.micGain ?? 1.0));
+    if (voicePipelineRef.current) {
+      voicePipelineRef.current.setMicGain(settings.micGain ?? 1.0);
     }
   }, [settings.micGain]);
 
-  // Push-to-Talk key listener
+  useEffect(() => {
+    if (voicePipelineRef.current) {
+      voicePipelineRef.current.setGate(settings.vadThreshold, settings.inputMode !== "ptt");
+    }
+  }, [settings.vadThreshold, settings.inputMode]);
+
+  // Push-to-Talk key listener (also resets on window blur so Alt-Tab never sticks mic open!)
   useEffect(() => {
     if (!inVoice || settings.inputMode !== "ptt") return;
     const onDown = (e: KeyboardEvent) => {
@@ -1441,30 +1473,46 @@ export function useMesh({
         applyLocalAudioEnabled();
       }
     };
+    const onBlur = () => {
+      if (pttPressedRef.current) {
+        pttPressedRef.current = false;
+        applyLocalAudioEnabled();
+      }
+    };
     window.addEventListener("keydown", onDown);
     window.addEventListener("keyup", onUp);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", onBlur);
     };
   }, [inVoice, settings.inputMode, settings.pttKey, applyLocalAudioEnabled]);
 
-  // Speaking detector loop (with brief hold so green ring feels smooth like Discord)
+  // Network-verified speaking detector loop:
+  // Your own green glow lights up ONLY when:
+  //   1) Mic isn't muted/deafened and noise gate (or PTT) is open, AND
+  //   2) Voice RTP bytes are ACTUALLY leaving over the network to at least one connected peer!
   useEffect(() => {
     if (!inVoice) {
       setLocalSpeaking(false);
+      setLocalGateOpen(false);
+      setLocalSendingRtp(false);
+      localGateOpenRef.current = false;
+      localSendingRtpRef.current = false;
       localMicLevelRef.current = 0;
       return;
     }
     let localHoldUntil = 0;
     const peerHoldUntil: Record<string, number> = {};
+
     const id = window.setInterval(() => {
       const now = Date.now();
-      if (localAnalyserRef.current && !mutedRef.current && !deafenedRef.current) {
-        const { ctx, analyser } = localAnalyserRef.current;
-        if (ctx.state === "suspended") ctx.resume().catch(() => {});
-        const buf = new Uint8Array(analyser.frequencyBinCount);
-        analyser.getByteTimeDomainData(buf);
+      const pipeline = voicePipelineRef.current;
+      if (pipeline && !mutedRef.current && !deafenedRef.current) {
+        if (pipeline.ctx.state === "suspended") pipeline.ctx.resume().catch(() => {});
+        const buf = new Uint8Array(pipeline.preGateAnalyser.frequencyBinCount);
+        pipeline.preGateAnalyser.getByteTimeDomainData(buf);
         let sum = 0;
         for (let i = 0; i < buf.length; i++) {
           const v = (buf[i] - 128) / 128;
@@ -1472,20 +1520,28 @@ export function useMesh({
         }
         const rms = Math.sqrt(sum / buf.length);
         localMicLevelRef.current = rms;
-        const active =
-          settingsRef.current.inputMode === "ptt"
-            ? pttPressedRef.current && rms > 0.005
-            : rms > settingsRef.current.vadThreshold;
-        if (active) localHoldUntil = now + 220;
+
+        const isPtt = settingsRef.current.inputMode === "ptt";
+        const gateOpen = isPtt ? pttPressedRef.current : pipeline.isGateOpen();
+        localGateOpenRef.current = gateOpen;
+        setLocalGateOpen(gateOpen);
+
+        const sendingNow = gateOpen && localSendingRtpRef.current;
+        if (sendingNow) localHoldUntil = now + 220;
         setLocalSpeaking(now < localHoldUntil);
       } else {
         localMicLevelRef.current = 0;
+        localGateOpenRef.current = false;
+        setLocalGateOpen(false);
         setLocalSpeaking(false);
       }
 
       const next: Record<string, boolean> = {};
       for (const [peerId, entry] of entriesRef.current.entries()) {
-        if (!entry.analyser) continue;
+        if (!entry.analyser || !entry.inVoice || entry.muted || entry.deafened) {
+          next[peerId] = false;
+          continue;
+        }
         if (entry.audioCtx && entry.audioCtx.state === "suspended") {
           entry.audioCtx.resume().catch(() => {});
         }
@@ -1496,13 +1552,47 @@ export function useMesh({
           const v = (buf[i] - 128) / 128;
           sum += v * v;
         }
-        if (Math.sqrt(sum / buf.length) > 0.006) {
+        if (Math.sqrt(sum / buf.length) > 0.008) {
           peerHoldUntil[peerId] = now + 220;
         }
         next[peerId] = now < (peerHoldUntil[peerId] || 0);
       }
       setSpeakingPeers(next);
     }, 75);
+
+    // Real outbound RTP byte monitor (every 350ms): proves packets are leaving to friends!
+    const rtpMonitor = window.setInterval(async () => {
+      if (!inVoiceRef.current) return;
+      const now = Date.now();
+      let anySending = false;
+      for (const entry of entriesRef.current.values()) {
+        if (!isEntryHealthy(entry)) continue;
+        const dirOk = entry.pc
+          .getTransceivers()
+          .some(
+            (t) =>
+              t.sender.track?.kind === "audio" &&
+              (t.currentDirection === "sendrecv" || t.currentDirection === "sendonly")
+          );
+        if (!dirOk) continue;
+        try {
+          const stats = await entry.pc.getStats();
+          let sent = 0;
+          stats.forEach((r: any) => {
+            if (r.type === "outbound-rtp" && r.kind === "audio") sent += r.bytesSent || 0;
+          });
+          if (typeof entry.lastAudioBytesSent === "number" && sent > entry.lastAudioBytesSent) {
+            entry.lastAudioSentActiveAt = now;
+          }
+          entry.lastAudioBytesSent = sent;
+          if (entry.lastAudioSentActiveAt && now - entry.lastAudioSentActiveAt < 1400) {
+            anySending = true;
+          }
+        } catch {}
+      }
+      localSendingRtpRef.current = anySending;
+      setLocalSendingRtp(anySending);
+    }, 350);
 
     // Self-healing voice watchdog: ensures every open peer actually has an active sendrecv/sendonly audio track
     const watchdog = window.setInterval(() => {
@@ -1547,7 +1637,7 @@ export function useMesh({
           entry.pc
             .setLocalDescription()
             .then(() => {
-              sendOverChatDc(entry, { type: "rtc_desc", description: entry.pc.localDescription });
+              sendOverChatDc(entry, { type: "rtc_desc", description: tuneDesc(entry.pc.localDescription) });
               netLog(`Автоповтор SDP (голос, было ${prevDir}) → ${entry.name}`);
             })
             .catch((e) => {
@@ -1562,6 +1652,7 @@ export function useMesh({
 
     return () => {
       window.clearInterval(id);
+      window.clearInterval(rtpMonitor);
       window.clearInterval(watchdog);
     };
   }, [inVoice, sendOverChatDc]);
@@ -1789,45 +1880,35 @@ export function useMesh({
   }, []);
 
   const joinVoice = useCallback(async () => {
+    let rawStream: MediaStream | null = null;
+    let pipeline: VoicePipeline | null = null;
     try {
-      const audioConstraints: MediaTrackConstraints = {
-        echoCancellation: settingsRef.current.echoCancellation,
-        noiseSuppression: settingsRef.current.noiseSuppression,
-        autoGainControl: settingsRef.current.autoGainControl,
-      };
-      if (settingsRef.current.micDeviceId) {
-        audioConstraints.deviceId = { ideal: settingsRef.current.micDeviceId };
-      }
-      const rawStream = await navigator.mediaDevices.getUserMedia({
+      const s = settingsRef.current;
+      const requestedMode = resolveNoiseMode(s.noiseSuppressionMode, s.noiseSuppression);
+      const audioConstraints = audioConstraintsForMode(requestedMode, {
+        micDeviceId: s.micDeviceId,
+        echoCancellation: s.echoCancellation,
+        autoGainControl: s.autoGainControl,
+      });
+      rawStream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraints,
         video: false,
       });
+
+      pipeline = await createVoicePipeline(rawStream, {
+        noiseSuppressionMode: requestedMode,
+        micGain: s.micGain ?? 1.0,
+        vadThreshold: s.vadThreshold,
+        gateEnabled: s.inputMode !== "ptt",
+        onLog: netLog,
+      });
+
+      // Clean up any previous pipeline just in case
+      voicePipelineRef.current?.destroy();
+      voicePipelineRef.current = pipeline;
       localRawAudioRef.current = rawStream;
 
-      const ctx = new AudioContext();
-      ctx.resume().catch(() => {});
-      const src = ctx.createMediaStreamSource(rawStream);
-      const gainNode = ctx.createGain();
-      const micGain = Math.min(4, Math.max(0.5, settingsRef.current.micGain ?? 1.0));
-      gainNode.gain.value = micGain;
-      // Gentle limiter prevents digital clipping when micGain is boosted (200-400%)
-      const limiter = ctx.createDynamicsCompressor();
-      limiter.threshold.value = -6;
-      limiter.knee.value = 6;
-      limiter.ratio.value = 12;
-      limiter.attack.value = 0.003;
-      limiter.release.value = 0.15;
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      const dest = ctx.createMediaStreamDestination();
-      src.connect(gainNode);
-      gainNode.connect(limiter);
-      limiter.connect(analyser);
-      limiter.connect(dest);
-      localAnalyserRef.current = { ctx, analyser };
-      localMicGainRef.current = gainNode;
-
-      const stream = dest.stream;
+      const stream = pipeline.outputStream;
       localAudioRef.current = stream;
 
       setInVoice(true);
@@ -1836,7 +1917,9 @@ export function useMesh({
 
       // Add mic track to all already-open peer connections (renegotiates over DataChannel!)
       const rawLabel = rawStream.getAudioTracks()[0]?.label || "default";
-      netLog(`Вход в голос (микрофон: ${rawLabel}, усиление: ${Math.round(micGain * 100)}%)`);
+      netLog(
+        `Вход в голос (микрофон: ${rawLabel}, шумодав: ${pipeline.activeMode}, усиление: ${Math.round((s.micGain ?? 1.0) * 100)}%)`
+      );
       for (const entry of entriesRef.current.values()) {
         for (const track of stream.getAudioTracks()) {
           const reusable = entry.pc
@@ -1857,7 +1940,7 @@ export function useMesh({
               entry.makingOffer = true;
               try {
                 await entry.pc.setLocalDescription();
-                sendOverChatDc(entry, { type: "rtc_desc", description: entry.pc.localDescription });
+                sendOverChatDc(entry, { type: "rtc_desc", description: tuneDesc(entry.pc.localDescription) });
                 netLog(`Отправлен SDP offer (голос, reuse) → ${entry.name}`);
               } catch (err) {
                 netLog(`Ошибка ренегоциации (reuse) с ${entry.name}: ${String(err)}`);
@@ -1871,7 +1954,12 @@ export function useMesh({
         }
       }
       broadcastVoiceState();
-      callbacksRef.current.onToast("Вы вошли в голосовой канал", "success");
+      callbacksRef.current.onToast(
+        pipeline.activeMode === "rnnoise"
+          ? "Вы в голосе (ИИ-шумодав RNNoise активен)"
+          : "Вы вошли в голосовой канал",
+        "success"
+      );
 
       // One-shot diagnostic check 3.5s after joining voice so network.log proves RTP direction
       window.setTimeout(async () => {
@@ -1897,6 +1985,8 @@ export function useMesh({
         }
       }, 3500);
     } catch (e) {
+      pipeline?.destroy();
+      rawStream?.getTracks().forEach((t) => t.stop());
       callbacksRef.current.onToast(`Нет доступа к микрофону: ${String(e)}`, "error");
     }
   }, [applyLocalAudioEnabled, broadcastVoiceState, sendOverChatDc]);
@@ -1945,15 +2035,18 @@ export function useMesh({
       }
       localRawAudioRef.current = null;
     }
-    localMicGainRef.current = null;
-    localMicLevelRef.current = 0;
-    if (localAnalyserRef.current) {
-      localAnalyserRef.current.ctx.close().catch(() => {});
-      localAnalyserRef.current = null;
+    if (voicePipelineRef.current) {
+      voicePipelineRef.current.destroy();
+      voicePipelineRef.current = null;
     }
+    localMicLevelRef.current = 0;
+    localGateOpenRef.current = false;
+    localSendingRtpRef.current = false;
     setInVoice(false);
     inVoiceRef.current = false;
     setLocalSpeaking(false);
+    setLocalGateOpen(false);
+    setLocalSendingRtp(false);
     broadcastVoiceState();
     netLog("Выход из голоса");
   }, [broadcastVoiceState, stopScreenShare]);
@@ -2212,6 +2305,8 @@ export function useMesh({
     deafened,
     screenSharing,
     localSpeaking,
+    localGateOpen,
+    localSendingRtp,
     localScreenStream,
     remoteScreens,
     speakingPeers,

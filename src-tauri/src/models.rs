@@ -49,6 +49,7 @@ pub struct AppSettings {
     pub mic_device_id: String,
     pub speaker_device_id: String,
     pub noise_suppression: bool,
+    pub noise_suppression_mode: String, // "rnnoise" | "browser" | "off"
     pub echo_cancellation: bool,
     pub auto_gain_control: bool,
     pub input_mode: String, // "vad" | "ptt"
@@ -93,6 +94,7 @@ impl Default for AppSettings {
             mic_device_id: String::new(),
             speaker_device_id: String::new(),
             noise_suppression: true,
+            noise_suppression_mode: "rnnoise".to_string(),
             echo_cancellation: true,
             auto_gain_control: true,
             input_mode: "vad".to_string(),

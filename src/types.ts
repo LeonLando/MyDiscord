@@ -33,6 +33,7 @@ export interface AppSettings {
   micDeviceId: string;
   speakerDeviceId: string;
   noiseSuppression: boolean;
+  noiseSuppressionMode?: "rnnoise" | "browser" | "off" | string;
   echoCancellation: boolean;
   autoGainControl: boolean;
   inputMode: "vad" | "ptt" | string;

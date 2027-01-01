@@ -130,6 +130,7 @@ export default function App() {
       micDeviceId: "",
       speakerDeviceId: "",
       noiseSuppression: true,
+      noiseSuppressionMode: "rnnoise",
       echoCancellation: true,
       autoGainControl: true,
       inputMode: "vad",
@@ -689,6 +690,13 @@ export default function App() {
                       <div
                         className={`avatar sm ${rtc.localSpeaking ? "speaking" : ""}`}
                         style={{ background: profile.color }}
+                        title={
+                          rtc.localSpeaking
+                            ? "Голос уходит друзьям по сети"
+                            : rtc.localGateOpen && connectedPeers.length > 0 && !rtc.localSendingRtp
+                            ? "Микрофон открыт, но звук пока не уходит по сети"
+                            : undefined
+                        }
                       >
                         {profile.name.charAt(0).toUpperCase()}
                       </div>
@@ -712,6 +720,14 @@ export default function App() {
                             }}
                           >
                             ЭФИР
+                          </span>
+                        )}
+                        {rtc.localGateOpen && connectedPeers.length > 0 && !rtc.localSendingRtp && !rtc.muted && !rtc.deafened && (
+                          <span
+                            title="Голос пока не уходит друзьям по сети"
+                            style={{ fontSize: 10, color: "#f0b232", fontWeight: 600 }}
+                          >
+                            нет RTP
                           </span>
                         )}
                         {rtc.muted && <MicOff size={13} color="var(--red)" />}

@@ -27,6 +27,13 @@ import {
   type UpdateCheckResult,
   type UserProfile,
 } from "../types";
+import {
+  audioConstraintsForMode,
+  createVoicePipeline,
+  resolveNoiseMode,
+  type NoiseSuppressionMode,
+  type VoicePipeline,
+} from "../lib/voicePipeline";
 
 type TabId = "profile" | "audio" | "video" | "network" | "security" | "updates" | "ui";
 
@@ -90,20 +97,26 @@ export function SettingsModal({
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [testingMic, setTestingMic] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [gateOpen, setGateOpen] = useState(false);
+  const [activeNoiseMode, setActiveNoiseMode] = useState<NoiseSuppressionMode>("rnnoise");
   const [bindingKey, setBindingKey] = useState(false);
   const [diag, setDiag] = useState<NetworkDiagnostics | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [seedVersion, setSeedVersion] = useState(appVersion);
   const [seedNotes, setSeedNotes] = useState("");
-  const micTestRef = useRef<{ stream: MediaStream; ctx: AudioContext; gain: GainNode; raf: number } | null>(null);
-  const draftMicGainRef = useRef(settings.micGain ?? 1.0);
-  draftMicGainRef.current = draft.micGain ?? 1.0;
+  const micTestRef = useRef<{ stream: MediaStream; pipeline: VoicePipeline; raf: number } | null>(null);
 
   useEffect(() => {
     if (micTestRef.current) {
-      micTestRef.current.gain.gain.value = Math.min(4, Math.max(0.5, draft.micGain ?? 1.0));
+      micTestRef.current.pipeline.setMicGain(draft.micGain ?? 1.0);
     }
   }, [draft.micGain]);
+
+  useEffect(() => {
+    if (micTestRef.current) {
+      micTestRef.current.pipeline.setGate(draft.vadThreshold, draft.inputMode !== "ptt");
+    }
+  }, [draft.vadThreshold, draft.inputMode]);
 
   const loadAudioDevices = async (requestPermission = false) => {
     if (!navigator.mediaDevices?.enumerateDevices) {
@@ -162,8 +175,8 @@ export function SettingsModal({
     return () => {
       if (micTestRef.current) {
         cancelAnimationFrame(micTestRef.current.raf);
+        micTestRef.current.pipeline.destroy();
         micTestRef.current.stream.getTracks().forEach((t) => t.stop());
-        micTestRef.current.ctx.close().catch(() => {});
       }
     };
   }, []);
@@ -202,47 +215,47 @@ export function SettingsModal({
     if (testingMic) {
       if (micTestRef.current) {
         cancelAnimationFrame(micTestRef.current.raf);
+        micTestRef.current.pipeline.destroy();
         micTestRef.current.stream.getTracks().forEach((t) => t.stop());
-        micTestRef.current.ctx.close().catch(() => {});
         micTestRef.current = null;
       }
       setTestingMic(false);
       setMicLevel(0);
+      setGateOpen(false);
       return;
     }
     try {
-      const constraints: MediaTrackConstraints = {
-        noiseSuppression: draft.noiseSuppression,
+      const requestedMode = resolveNoiseMode(draft.noiseSuppressionMode, draft.noiseSuppression);
+      const constraints = audioConstraintsForMode(requestedMode, {
+        micDeviceId: draft.micDeviceId,
         echoCancellation: draft.echoCancellation,
         autoGainControl: draft.autoGainControl,
-      };
-      if (draft.micDeviceId) constraints.deviceId = { ideal: draft.micDeviceId };
+      });
       const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
-      const ctx = new AudioContext();
-      ctx.resume().catch(() => {});
-      const src = ctx.createMediaStreamSource(stream);
-      const gain = ctx.createGain();
-      gain.gain.value = Math.min(4, Math.max(0.5, draftMicGainRef.current));
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      src.connect(gain);
-      gain.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
+      const pipeline = await createVoicePipeline(stream, {
+        noiseSuppressionMode: requestedMode,
+        micGain: draft.micGain ?? 1.0,
+        vadThreshold: draft.vadThreshold,
+        gateEnabled: draft.inputMode !== "ptt",
+        onGateChange: (open) => setGateOpen(open),
+      });
+      setActiveNoiseMode(pipeline.activeMode);
+      const data = new Uint8Array(pipeline.preGateAnalyser.frequencyBinCount);
       const loop = () => {
-        if (ctx.state === "suspended") ctx.resume().catch(() => {});
-        analyser.getByteTimeDomainData(data);
+        if (pipeline.ctx.state === "suspended") pipeline.ctx.resume().catch(() => {});
+        pipeline.preGateAnalyser.getByteTimeDomainData(data);
         let sum = 0;
         for (let i = 0; i < data.length; i++) {
           const v = (data[i] - 128) / 128;
           sum += v * v;
         }
-        // Store raw RMS so the bar and threshold line match 1-to-1 with voice detection
         setMicLevel(Math.sqrt(sum / data.length));
+        setGateOpen(pipeline.isGateOpen());
         if (micTestRef.current) {
           micTestRef.current.raf = requestAnimationFrame(loop);
         }
       };
-      micTestRef.current = { stream, ctx, gain, raf: 0 };
+      micTestRef.current = { stream, pipeline, raf: 0 };
       micTestRef.current.raf = requestAnimationFrame(loop);
       setTestingMic(true);
       loadAudioDevices(false);
@@ -487,9 +500,12 @@ export function SettingsModal({
                   )}
                   <div className="field" style={{ gap: 4 }}>
                     <label style={{ fontSize: 11, display: "flex", justifyContent: "space-between" }}>
-                      <span>Порог срабатывания голоса (индикатор зелёного кружка)</span>
-                      <span style={{ color: micLevel > draft.vadThreshold ? "var(--green)" : "var(--text-muted)" }}>
-                        {testingMic ? `уровень ${micLevel.toFixed(3)} · ` : ""}порог {draft.vadThreshold.toFixed(3)}
+                      <span>Порог шумодава (ниже — полная тишина другу)</span>
+                      <span style={{ color: gateOpen ? "var(--green)" : "var(--text-muted)" }}>
+                        {testingMic
+                          ? `${gateOpen ? "ОТКРЫТ" : "ЗАКРЫТ"} · уровень ${micLevel.toFixed(3)} · `
+                          : ""}
+                        порог {draft.vadThreshold.toFixed(3)}
                       </span>
                     </label>
                     <input
@@ -502,6 +518,11 @@ export function SettingsModal({
                       style={{ accentColor: "#5865f2" }}
                     />
                   </div>
+                  {testingMic && (
+                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      Активный шумодав: {activeNoiseMode === "rnnoise" ? "ИИ RNNoise (48 кГц)" : activeNoiseMode === "browser" ? "Стандартный (WebRTC)" : "Выключен"} · гейт закрывает паузы плавно (без шорохов)
+                    </span>
+                  )}
                 </div>
 
                 <div className="field">
@@ -534,12 +555,28 @@ export function SettingsModal({
                   </div>
                 )}
 
-                <Toggle
-                  title="Шумоподавление"
-                  desc="Убирает фоновый шум вентилятора и клавиатуры"
-                  checked={draft.noiseSuppression}
-                  onChange={(v) => setDraft({ ...draft, noiseSuppression: v })}
-                />
+                <div className="field">
+                  <label>Шумоподавление</label>
+                  <select
+                    className="select"
+                    value={resolveNoiseMode(draft.noiseSuppressionMode, draft.noiseSuppression)}
+                    onChange={(e) => {
+                      const mode = e.target.value as NoiseSuppressionMode;
+                      setDraft({
+                        ...draft,
+                        noiseSuppressionMode: mode,
+                        noiseSuppression: mode !== "off",
+                      });
+                    }}
+                  >
+                    <option value="rnnoise">ИИ-шумодав (RNNoise, как в Discord — лучше всего)</option>
+                    <option value="browser">Стандартный (WebRTC)</option>
+                    <option value="off">Выключено (для студийных микрофонов)</option>
+                  </select>
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    RNNoise убирает шорохи, клавиатуру, кулер и шипение даже во время речи. Для применения в уже открытом звонке переподключитесь к голосу.
+                  </span>
+                </div>
                 <Toggle
                   title="Эхоподавление"
                   desc="Помогает, если кто-то сидит без наушников"
