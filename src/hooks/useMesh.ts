@@ -289,8 +289,15 @@ export function useMesh({
       { joinedAt: localJoinedAtRef.current, id: localPeerIdRef.current },
     ];
     for (const [id, e] of entriesRef.current.entries()) {
-      const dcOpen = e.chatDc?.readyState === "open";
-      const connected = dcOpen;
+      const ice = e.pc.iceConnectionState;
+      const pcs = e.pc.connectionState;
+      const alive =
+        ice !== "failed" &&
+        ice !== "disconnected" &&
+        ice !== "closed" &&
+        pcs !== "failed" &&
+        pcs !== "closed";
+      const connected = alive && e.chatDc?.readyState === "open";
       if (connected) candidates.push({ joinedAt: e.joinedAt || Date.now(), id });
       map.set(id, {
         peerId: id,
@@ -901,6 +908,14 @@ export function useMesh({
       pc.onnegotiationneeded = async () => {
         // Initial connection offer is handled explicitly with bundled ICE over signaling
         if (!entry.chatDc || entry.chatDc.readyState !== "open") return;
+        if (
+          pc.iceConnectionState === "failed" ||
+          pc.iceConnectionState === "disconnected" ||
+          pc.connectionState === "failed" ||
+          pc.connectionState === "closed"
+        ) {
+          return;
+        }
         try {
           entry.makingOffer = true;
           await pc.setLocalDescription();
@@ -996,18 +1011,32 @@ export function useMesh({
             .catch(() => {});
         } else if (st === "failed" || st === "disconnected") {
           if (st === "failed") {
-            entry.lastError = "Прямое соединение не пробилось (жёсткий NAT) — чат работает через релей";
-            entry.connectionKind = "offline";
-            netLog(`ICE failed для ${entry.name}`);
+            entry.lastError = "Прямое соединение разорвано — переподключаемся...";
+            entry.connectionKind = "reconnecting";
+            netLog(`ICE failed для ${entry.name} — сброс зомби-соединения`);
             syncPeersUI();
-          }
-          if (!entry.iceRestartTimer && entry.chatDc?.readyState === "open") {
+            if (entry.iceRestartTimer) window.clearTimeout(entry.iceRestartTimer);
             entry.iceRestartTimer = window.setTimeout(() => {
               entry.iceRestartTimer = undefined;
-              if (pc.connectionState !== "closed" && typeof pc.restartIce === "function") {
-                pc.restartIce();
+              destroyPeerEntry(peerId, false);
+              sendAnnounce(peerId, "announce");
+            }, 1500);
+          } else if (!entry.iceRestartTimer) {
+            entry.connectionKind = "reconnecting";
+            syncPeersUI();
+            // If still disconnected after 4s, the peer likely restarted/reloaded -> destroy zombie PC and re-announce!
+            entry.iceRestartTimer = window.setTimeout(() => {
+              entry.iceRestartTimer = undefined;
+              if (
+                pc.iceConnectionState === "disconnected" ||
+                pc.iceConnectionState === "failed" ||
+                pc.connectionState === "failed"
+              ) {
+                netLog(`Долгий обрыв с ${entry.name} — перезапуск P2P`);
+                destroyPeerEntry(peerId, false);
+                sendAnnounce(peerId, "announce");
               }
-            }, 3000);
+            }, 4000);
           }
         }
       };
@@ -1018,14 +1047,31 @@ export function useMesh({
     [attachRemoteAudio, sendOverChatDc, syncPeersUI, wireChatDc, wireFilesDc]
   );
 
+  const isEntryHealthy = (entry: PeerConnEntry | undefined): boolean => {
+    if (!entry) return false;
+    const ice = entry.pc.iceConnectionState;
+    const pcs = entry.pc.connectionState;
+    if (ice === "failed" || ice === "disconnected" || ice === "closed") return false;
+    if (pcs === "failed" || pcs === "disconnected" || pcs === "closed") return false;
+    return entry.chatDc?.readyState === "open";
+  };
+
   const initiateBundledOffer = useCallback(
     async (peerId: string, name: string, color: string) => {
       const existing = entriesRef.current.get(peerId);
-      // Avoid killing an already-open or freshly-started offer attempt (prevents duplicate-offer deadlock!)
+      // Avoid killing a healthy open or freshly-started connecting attempt
       if (existing) {
-        if (existing.chatDc?.readyState === "open") return;
+        if (isEntryHealthy(existing)) return;
+        const ice = existing.pc.iceConnectionState;
+        const pcs = existing.pc.connectionState;
+        const isDead =
+          ice === "failed" ||
+          ice === "disconnected" ||
+          ice === "closed" ||
+          pcs === "failed" ||
+          pcs === "closed";
         const age = Date.now() - (existing.offerStartedAt || 0);
-        if (age < 7000 && existing.pc.iceConnectionState !== "failed" && existing.pc.connectionState !== "failed") {
+        if (!isDead && age < 6000) {
           return;
         }
       }
@@ -1065,7 +1111,10 @@ export function useMesh({
   useEffect(() => {
     const u1 = listen<{ connected: boolean }>("signaling-status", (ev) => {
       setSignalingOnline(ev.payload.connected);
-      if (ev.payload.connected && roomIdRef.current && announcedRoomRef.current !== roomIdRef.current) {
+      if (!ev.payload.connected) {
+        // Force fresh announce once signaling reconnects!
+        announcedRoomRef.current = null;
+      } else if (roomIdRef.current && announcedRoomRef.current !== roomIdRef.current) {
         announcedRoomRef.current = roomIdRef.current;
         sendAnnounce(null, "announce");
       }
@@ -1131,8 +1180,7 @@ export function useMesh({
 
         // Deterministic single initiator avoids dual-dial collision!
         const existing = entriesRef.current.get(fromId);
-        const alreadyOpen = existing?.chatDc?.readyState === "open";
-        if (!alreadyOpen && localPeerIdRef.current < fromId) {
+        if (!isEntryHealthy(existing) && localPeerIdRef.current < fromId) {
           await initiateBundledOffer(fromId, name, color);
         }
       } else if (env.kind === "waiting_approval") {
@@ -1187,17 +1235,24 @@ export function useMesh({
         }
         await invoke("upsert_known_peer", { peerId: fromId, name, color }).catch(() => {});
         const existing = entriesRef.current.get(fromId);
-        const alreadyOpen = existing?.chatDc?.readyState === "open";
+        const healthyOpen = isEntryHealthy(existing);
+        const isDeadZombie =
+          !!existing &&
+          (existing.pc.iceConnectionState === "failed" ||
+            existing.pc.iceConnectionState === "disconnected" ||
+            existing.pc.iceConnectionState === "closed" ||
+            existing.pc.connectionState === "failed" ||
+            existing.pc.connectionState === "closed");
+        const incomingOfferId = env.payload.offerId || "";
+        const sameOfferId = !!incomingOfferId && existing?.offerId === incomingOfferId;
         const recentlyConnecting =
           !!existing &&
-          Date.now() - (existing.offerStartedAt || 0) < 7000 &&
-          existing.pc.iceConnectionState !== "failed" &&
-          existing.pc.connectionState !== "failed";
+          !isDeadZombie &&
+          Date.now() - (existing.offerStartedAt || 0) < 5000;
 
         netLog(`Получен WebRTC Offer от ${name}`);
-        const incomingOfferId = env.payload.offerId || "";
-        // Ignore duplicate/rapid-fire re-offers while an offer handshake is actively in flight!
-        if (alreadyOpen || (incomingOfferId && existing?.offerId === incomingOfferId) || recentlyConnecting) {
+        // Always replace dead/disconnected zombie PCs immediately!
+        if (sameOfferId || healthyOpen || recentlyConnecting) {
           netLog(`Пропущен повторный Offer от ${name} (уже подключаемся)`);
           return;
         }
@@ -1888,7 +1943,7 @@ export function useMesh({
         peerId: pid,
         name: entry.name,
         color: entry.color,
-        connected: entry.chatDc?.readyState === "open",
+        connected: isEntryHealthy(entry),
         isCoordinator: coord?.id === pid,
         connectionKind: entry.connectionKind,
         rttMs: entry.rttMs,

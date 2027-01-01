@@ -255,7 +255,8 @@ impl SignalingClient {
     }
 
     async fn listen_loop(self: Arc<Self>) {
-        let url = format!("{}/{}/json", self.base_url, self.topic);
+        // Use ?since=15s so messages sent during a brief SSE blip are not dropped (deduped by seen_ids)
+        let url = format!("{}/{}/json?since=15s", self.base_url, self.topic);
         self.log_event(format!(
             "Сигналинг v{APP_VERSION}: подключение к {} (канал {})",
             self.base_url,
