@@ -12,14 +12,20 @@ use flate2::Compression;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::RwLock;
 
-pub const DEFAULT_SIGNALING_URL: &str = "https://ntfy.sh";
+pub const DEFAULT_SIGNALING_URL: &str = "https://ntfy.adminforge.de";
+const DEFAULT_SIGNALING_POOL: &[&str] = &[
+    "https://ntfy.adminforge.de",
+    "https://ntfy.tedomum.fr",
+    "https://ntfy.hostux.net",
+    "https://ntfy.sh",
+];
 const INVITE_PREFIX_V2: &str = "MYDC2:";
 const INVITE_PREFIX_V1: &str = "MYDC1:";
 
@@ -193,6 +199,8 @@ pub struct SignalingClient {
     pub base_url: String,
     pub backup_urls: Vec<String>,
     active_url: Arc<RwLock<String>>,
+    connected_urls: Arc<RwLock<HashSet<String>>>,
+    cooldown_until: Arc<RwLock<HashMap<String, i64>>>,
     pub topic: String,
     key: [u8; 32],
     signing_key: SigningKey,
@@ -219,19 +227,27 @@ impl SignalingClient {
     ) -> Arc<Self> {
         let base_url = {
             let trimmed = custom_url.trim().trim_end_matches('/');
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed == "https://ntfy.sh" {
                 DEFAULT_SIGNALING_URL.to_string()
             } else {
                 trimmed.to_string()
             }
         };
         let mut urls = vec![base_url.clone()];
-        for b in backup_urls {
-            let t = b.trim().trim_end_matches('/').to_string();
-            if !t.is_empty() && t.starts_with("http") && !urls.contains(&t) {
+        for b in DEFAULT_SIGNALING_POOL {
+            let t = b.to_string();
+            if !urls.contains(&t) {
                 urls.push(t);
             }
         }
+        for b in backup_urls {
+            let t = b.trim().trim_end_matches('/').to_string();
+            // Skip known-dead default ntfy.envs.net unless user typed it as custom_relay_url
+            if !t.is_empty() && t.starts_with("http") && t != "https://ntfy.envs.net" && !urls.contains(&t) {
+                urls.push(t);
+            }
+        }
+        urls.truncate(4);
         let topic = derive_room_topic(&room);
         let key = derive_room_key(&room);
         let ed_seed = match storage.load_or_create_ed25519_key() {
@@ -256,8 +272,10 @@ impl SignalingClient {
             local_peer_id,
             room,
             base_url: base_url.clone(),
-            backup_urls: urls,
+            backup_urls: urls.clone(),
             active_url: Arc::new(RwLock::new(base_url)),
+            connected_urls: Arc::new(RwLock::new(HashSet::new())),
+            cooldown_until: Arc::new(RwLock::new(HashMap::new())),
             topic,
             key,
             signing_key,
@@ -272,10 +290,25 @@ impl SignalingClient {
             last_error: Arc::new(RwLock::new(None)),
         });
 
-        let c = client.clone();
+        let c_log = client.clone();
+        let topic_short = client.topic[..12].to_string();
+        let pool_desc = urls.join(", ");
         tokio::spawn(async move {
-            c.listen_loop().await;
+            c_log
+                .log_event(format!(
+                    "Сигналинг v{APP_VERSION}: пул [{pool_desc}] (канал {topic_short})"
+                ))
+                .await;
         });
+
+        // Parallel multi-relay listen: eliminates split-brain & 429 deadlocks!
+        // seen_ids deduplicates frames across all active SSE streams.
+        for u in urls {
+            let c = client.clone();
+            tokio::spawn(async move {
+                c.listen_single_loop(u).await;
+            });
+        }
 
         client
     }
@@ -316,45 +349,39 @@ impl SignalingClient {
         }
     }
 
-    async fn listen_loop(self: Arc<Self>) {
+    async fn listen_single_loop(self: Arc<Self>, cur_base: String) {
         // Use ?since=45s so messages sent during a brief SSE blip are not dropped (deduped by seen_ids)
-        let mut url_idx = 0usize;
-        let mut consecutive_failures = 0u32;
         let mut backoff_secs = 2u64;
 
-        let first_base = self.backup_urls[0].clone();
-        self.log_event(format!(
-            "Сигналинг v{APP_VERSION}: подключение к {} (канал {})",
-            first_base,
-            &self.topic[..12]
-        ))
-        .await;
-
         while !self.shutdown.load(Ordering::Relaxed) {
-            let cur_base = self.backup_urls[url_idx % self.backup_urls.len()].clone();
-            *self.active_url.write().await = cur_base.clone();
             let url = format!("{}/{}/json?since=45s", cur_base, self.topic);
             let req = self.http.get(&url).send().await;
 
             match req {
                 Ok(resp) if resp.status().is_success() => {
                     backoff_secs = 2;
-                    consecutive_failures = 0;
+                    let was_connected = self.connected.load(Ordering::Relaxed);
+                    {
+                        let mut set = self.connected_urls.write().await;
+                        set.insert(cur_base.clone());
+                    }
                     self.connected.store(true, Ordering::Relaxed);
                     *self.last_error.write().await = None;
-                    let _ = self.app.emit(
-                        "signaling-status",
-                        serde_json::json!({ "connected": true, "url": cur_base }),
-                    );
+                    if !was_connected {
+                        let active = self.active_url.read().await.clone();
+                        let _ = self.app.emit(
+                            "signaling-status",
+                            serde_json::json!({ "connected": true, "url": active }),
+                        );
+                    }
                     self.log_event(format!("Сигналинг подключён: {cur_base} (E2E AES-256-GCM)"))
                         .await;
 
                     let mut stream = resp.bytes_stream();
                     let mut buf = String::new();
                     while !self.shutdown.load(Ordering::Relaxed) {
-                        // ntfy sends keepalive every ~45s; reconnect quickly if silent > 58s
                         let next_item =
-                            tokio::time::timeout(std::time::Duration::from_secs(58), stream.next())
+                            tokio::time::timeout(std::time::Duration::from_secs(75), stream.next())
                                 .await;
                         match next_item {
                             Ok(Some(Ok(chunk))) => {
@@ -378,56 +405,51 @@ impl SignalingClient {
                                     }
                                 }
                             }
-                            Ok(Some(Err(e))) => {
-                                self.log_event(format!("Сигналинг: разрыв потока ({e})")).await;
-                                break;
-                            }
-                            Ok(None) => {
-                                self.log_event("Сигналинг: поток закрыт сервером, переподключение...").await;
-                                break;
-                            }
-                            Err(_) => {
-                                self.log_event("Сигналинг: таймаут тишины 58с, переподключение...").await;
+                            Ok(Some(Err(_))) | Ok(None) | Err(_) => {
                                 break;
                             }
                         }
                     }
-                    self.connected.store(false, Ordering::Relaxed);
-                    let _ = self.app.emit(
-                        "signaling-status",
-                        serde_json::json!({ "connected": false, "url": cur_base }),
-                    );
+
+                    let still_any = {
+                        let mut set = self.connected_urls.write().await;
+                        set.remove(&cur_base);
+                        !set.is_empty()
+                    };
+                    self.connected.store(still_any, Ordering::Relaxed);
+                    if !still_any {
+                        let _ = self.app.emit(
+                            "signaling-status",
+                            serde_json::json!({ "connected": false, "url": cur_base }),
+                        );
+                    }
                 }
                 Ok(resp) => {
-                    consecutive_failures += 1;
-                    let msg = format!("Сервер сигналинга {cur_base} вернул HTTP {}", resp.status());
-                    *self.last_error.write().await = Some(msg.clone());
-                    self.connected.store(false, Ordering::Relaxed);
-                    self.log_event(msg).await;
+                    let status = resp.status();
+                    if status.as_u16() == 429 {
+                        self.log_event(format!("Сигналинг {cur_base}: HTTP 429 (пауза 60с)"))
+                            .await;
+                        backoff_secs = 60;
+                    } else {
+                        let msg = format!("Сервер сигналинга {cur_base} вернул HTTP {status}");
+                        *self.last_error.write().await = Some(msg.clone());
+                        self.log_event(msg).await;
+                    }
                 }
-                Err(e) => {
-                    consecutive_failures += 1;
-                    let msg = format!("Ошибка сигналинга ({cur_base}): {e}");
-                    *self.last_error.write().await = Some(msg.clone());
-                    self.connected.store(false, Ordering::Relaxed);
-                    self.log_event(msg).await;
+                Err(_) => {
+                    // Only escalate when NO server is connected to avoid log spam from one flaky relay
+                    if !self.connected.load(Ordering::Relaxed) {
+                        let msg = format!("Сигналинг {cur_base} недоступен, повтор...");
+                        *self.last_error.write().await = Some(msg);
+                    }
                 }
             }
 
             if self.shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            // Auto-failover to backup signaling server after 2 consecutive failures
-            if consecutive_failures >= 2 && self.backup_urls.len() > 1 {
-                url_idx = (url_idx + 1) % self.backup_urls.len();
-                consecutive_failures = 0;
-                let next_base = self.backup_urls[url_idx].clone();
-                self.log_event(format!("Переключение на резервный сигналинг: {next_base}"))
-                    .await;
-                backoff_secs = 1;
-            }
             tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-            backoff_secs = (backoff_secs * 2).min(15);
+            backoff_secs = (backoff_secs * 2).min(60);
         }
     }
 
@@ -560,25 +582,69 @@ impl SignalingClient {
             ));
         }
 
-        let base = self.active_url.read().await.clone();
-        let url = format!("{}/{}", base, self.topic);
-        let resp = self
-            .http
-            .post(&url)
-            .header("Content-Type", "text/plain; charset=utf-8")
-            .body(encrypted)
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await
-            .context("Не удалось отправить сигнал")?;
+        // Try active server first, then failover across all servers in pool (handles HTTP 429 instantly!)
+        let now = chrono::Utc::now().timestamp_millis();
+        let active = self.active_url.read().await.clone();
+        let cooldowns = self.cooldown_until.read().await.clone();
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err = format!("Ошибка отправки сигнала ({kind}): HTTP {status}");
-            self.log_event(err.clone()).await;
-            return Err(anyhow!("{err}"));
+        let mut candidates: Vec<String> = Vec::with_capacity(self.backup_urls.len());
+        if cooldowns.get(&active).copied().unwrap_or(0) <= now {
+            candidates.push(active.clone());
         }
-        Ok(())
+        for u in &self.backup_urls {
+            if !candidates.contains(u) && cooldowns.get(u).copied().unwrap_or(0) <= now {
+                candidates.push(u.clone());
+            }
+        }
+        if candidates.is_empty() {
+            // All servers in cooldown — try full pool anyway as last resort
+            candidates = self.backup_urls.clone();
+        }
+
+        let mut last_err = String::from("Нет доступных серверов сигналинга");
+        for base in candidates {
+            let url = format!("{}/{}", base, self.topic);
+            let res = self
+                .http
+                .post(&url)
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .body(encrypted.clone())
+                .timeout(std::time::Duration::from_secs(7))
+                .send()
+                .await;
+
+            match res {
+                Ok(resp) if resp.status().is_success() => {
+                    if base != active {
+                        *self.active_url.write().await = base.clone();
+                        self.log_event(format!("Отправка сигналов переключена на {base}"))
+                            .await;
+                    }
+                    return Ok(());
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let cd_secs = if status.as_u16() == 429 { 15 * 60 } else { 60 };
+                    self.cooldown_until
+                        .write()
+                        .await
+                        .insert(base.clone(), now + cd_secs * 1000);
+                    last_err = format!("Ошибка отправки сигнала ({kind}) через {base}: HTTP {status}");
+                    self.log_event(format!("{last_err} — пробуем резервный сервер"))
+                        .await;
+                }
+                Err(e) => {
+                    self.cooldown_until
+                        .write()
+                        .await
+                        .insert(base.clone(), now + 60 * 1000);
+                    last_err = format!("Ошибка отправки сигнала ({kind}) через {base}: {e}");
+                    self.log_event(format!("{last_err} — пробуем резервный сервер"))
+                        .await;
+                }
+            }
+        }
+        Err(anyhow!("{last_err}"))
     }
 
     pub fn stop(&self) {

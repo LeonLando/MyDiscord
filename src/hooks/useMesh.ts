@@ -462,8 +462,8 @@ export function useMesh({
   const sendSignalSafe = useCallback(async (toPeerId: string | null, kind: string, payload: any) => {
     try {
       await invoke("send_signal", { toPeerId, kind, payload });
-    } catch (e) {
-      netLog(`Ошибка отправки сигнала ${kind}: ${String(e)}`);
+    } catch {
+      // Exact HTTP / failover errors are already logged in Rust signaling.rs
     }
   }, []);
 
@@ -1690,13 +1690,12 @@ export function useMesh({
   }, [signalingOnline, roomId, profile?.id, sendAnnounce]);
 
   // Self-healing periodic retry with exponential backoff:
-  // Recovers missed WebRTC Offers during brief ntfy.sh SSE blips (15s x3),
-  // then backs off (45s -> 120s -> 300s) so truly offline peers never hit ntfy.sh rate limits!
+  // Sends ONE broadcast announce per retry (instead of 1 per offline peer) to conserve relay quotas!
   useEffect(() => {
     if (!signalingOnline || !roomId || !profile?.id) return;
     let lastRetryAt = Date.now();
     let retryStep = 0;
-    const delays = [15_000, 15_000, 15_000, 45_000, 120_000, 300_000];
+    const delays = [20_000, 30_000, 60_000, 120_000, 300_000];
     const id = window.setInterval(() => {
       if (waitingApprovalRef.current) return;
       const now = Date.now();
@@ -1722,9 +1721,7 @@ export function useMesh({
       if (now - lastRetryAt >= waitMs) {
         lastRetryAt = now;
         retryStep = Math.min(retryStep + 1, delays.length - 1);
-        for (const kp of offlinePeers) {
-          sendAnnounce(kp.peerId, "announce");
-        }
+        sendAnnounce(null, "announce");
       }
     }, 5000);
     return () => window.clearInterval(id);

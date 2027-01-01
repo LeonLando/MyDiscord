@@ -133,7 +133,12 @@ impl Default for AppSettings {
             network_mode: "auto".to_string(),
             enable_lan_discovery: true,
             custom_relay_url: String::new(),
-            backup_relay_urls: vec!["https://ntfy.envs.net".to_string()],
+            backup_relay_urls: vec![
+                "https://ntfy.adminforge.de".to_string(),
+                "https://ntfy.tedomum.fr".to_string(),
+                "https://ntfy.hostux.net".to_string(),
+                "https://ntfy.sh".to_string(),
+            ],
             stun_servers: vec![
                 "stun:stun.sipnet.ru:3478".to_string(),
                 "stun:stun.sipnet.net:3478".to_string(),
