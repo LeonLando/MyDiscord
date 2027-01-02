@@ -94,6 +94,14 @@ interface PeerConnEntry {
   remoteSourceNode?: MediaStreamAudioSourceNode;
   remoteAudioStream: MediaStream;
   remoteScreenStream: MediaStream;
+  remoteVoiceTrack?: MediaStreamTrack;
+  dcOpenedAt?: number;
+  voiceBridgeCapable: boolean;
+  voiceLinksCount: number;
+  directVoicePeers: Set<string>;
+  bridgedSenders: Map<string, { sender: RTCRtpSender; streamId: string; track: MediaStreamTrack }>;
+  incomingBridgeMap: Map<string, { sourcePeerId: string; sourceName: string }>;
+  relayedAudioEls: Map<string, { audioEl: HTMLAudioElement; sourcePeerId: string }>;
   iceRestartTimer?: number;
   lastVoiceRenegAt?: number;
   lastAudioBytesSent?: number;
@@ -494,6 +502,7 @@ export function useMesh({
       muted: mutedRef.current,
       deafened: deafenedRef.current,
       screenSharing: screenSharingRef.current,
+      voiceBridge: true,
     };
   }, [appVersion]);
 
@@ -532,10 +541,34 @@ export function useMesh({
         entry.audioEl.srcObject = null;
         entry.audioEl.remove();
       }
+      for (const rel of entry.relayedAudioEls.values()) {
+        rel.audioEl.pause();
+        rel.audioEl.srcObject = null;
+        rel.audioEl.remove();
+      }
+      entry.relayedAudioEls.clear();
+      entry.incomingBridgeMap.clear();
+      entry.bridgedSenders.clear();
+      entry.directVoicePeers.clear();
+      entry.remoteVoiceTrack = undefined;
       if (entry.audioCtx) {
         entry.audioCtx.close().catch(() => {});
       }
       entriesRef.current.delete(peerId);
+      // Stop bridging this departed peer's voice to any remaining peers immediately
+      for (const other of entriesRef.current.values()) {
+        const b = other.bridgedSenders.get(peerId);
+        if (b) {
+          try {
+            other.pc.removeTrack(b.sender);
+          } catch {}
+          if (other.chatDc?.readyState === "open") {
+            other.chatDc.send(JSON.stringify({ type: "bridge_stop", streamId: b.streamId }));
+          }
+          other.bridgedSenders.delete(peerId);
+        }
+        other.directVoicePeers.delete(peerId);
+      }
       setRemoteScreens((prev) => {
         if (!(peerId in prev)) return prev;
         const next = { ...prev };
@@ -817,6 +850,7 @@ export function useMesh({
       entry.chatDc = dc;
       dc.onopen = async () => {
         netLog(`P2P канал открыт с ${entry.name}`);
+        entry.dcOpenedAt = Date.now();
         entry.lastError = null;
         entry.lastSeenAt = Date.now();
         if (waitingApprovalRef.current) {
@@ -891,6 +925,10 @@ export function useMesh({
           if (msg.appVersion) entry.appVersion = msg.appVersion;
           if (typeof msg.inVoice === "boolean") {
             entry.inVoice = msg.inVoice;
+            if (!msg.inVoice) {
+              entry.voiceLinksCount = 0;
+              entry.directVoicePeers.clear();
+            }
             if (msg.type === "state" && msg.inVoice !== prevInVoice && settingsRef.current.soundEffects) {
               if (msg.inVoice) sounds.peerJoin();
               else sounds.peerLeave();
@@ -898,6 +936,7 @@ export function useMesh({
           }
           if (typeof msg.muted === "boolean") entry.muted = msg.muted;
           if (typeof msg.deafened === "boolean") entry.deafened = msg.deafened;
+          if (msg.voiceBridge === true) entry.voiceBridgeCapable = true;
           if (typeof msg.screenSharing === "boolean") {
             entry.screenSharing = msg.screenSharing;
             if (!msg.screenSharing) {
@@ -1051,6 +1090,25 @@ export function useMesh({
           try {
             await entry.pc.addIceCandidate(msg.candidate);
           } catch {}
+        } else if (msg.type === "voice_links") {
+          entry.voiceBridgeCapable = true;
+          entry.voiceLinksCount += 1;
+          const list = Array.isArray(msg.peerIds) ? msg.peerIds : [];
+          entry.directVoicePeers = new Set(list.filter((id: unknown) => typeof id === "string"));
+        } else if (msg.type === "bridge_map" && typeof msg.streamId === "string" && typeof msg.sourcePeerId === "string") {
+          entry.incomingBridgeMap.set(msg.streamId, {
+            sourcePeerId: msg.sourcePeerId,
+            sourceName: typeof msg.sourceName === "string" ? msg.sourceName : "Друг",
+          });
+        } else if (msg.type === "bridge_stop" && typeof msg.streamId === "string") {
+          entry.incomingBridgeMap.delete(msg.streamId);
+          const rel = entry.relayedAudioEls.get(msg.streamId);
+          if (rel) {
+            rel.audioEl.pause();
+            rel.audioEl.srcObject = null;
+            rel.audioEl.remove();
+            entry.relayedAudioEls.delete(msg.streamId);
+          }
         } else if (msg.type === "screen_stop") {
           entry.screenSharing = false;
           clearRemoteScreen(entry.peerId, entry);
@@ -1187,6 +1245,12 @@ export function useMesh({
         isSettingRemoteAnswerPending: false,
         remoteAudioStream: new MediaStream(),
         remoteScreenStream: new MediaStream(),
+        voiceBridgeCapable: false,
+        voiceLinksCount: 0,
+        directVoicePeers: new Set(),
+        bridgedSenders: new Map(),
+        incomingBridgeMap: new Map(),
+        relayedAudioEls: new Map(),
         joinedAt: Date.now(),
         appVersion: "",
         updateOffer: null,
@@ -1260,12 +1324,55 @@ export function useMesh({
         if (track.kind === "audio") {
           const incomingStream = ev.streams[0];
           const isScreenAudio = incomingStream && incomingStream.getVideoTracks().length > 0;
+          const bridgeInfo = incomingStream ? entry.incomingBridgeMap.get(incomingStream.id) : undefined;
           if (isScreenAudio) {
             entry.remoteScreenStream.addTrack(track);
             setRemoteScreens((prev) => ({
               ...prev,
               [peerId]: new MediaStream(entry.remoteScreenStream.getTracks()),
             }));
+          } else if (bridgeInfo && incomingStream) {
+            // Relayed 1-hop voice track from a friend who cannot reach us directly.
+            // NEVER store in entry.remoteVoiceTrack (prevents multi-hop echo loops).
+            const existingRel = entry.relayedAudioEls.get(incomingStream.id);
+            if (existingRel) {
+              existingRel.audioEl.pause();
+              existingRel.audioEl.srcObject = null;
+              existingRel.audioEl.remove();
+            }
+            const audioEl = document.createElement("audio");
+            audioEl.autoplay = true;
+            (audioEl as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+            audioEl.style.display = "none";
+            document.body.appendChild(audioEl);
+            audioEl.srcObject = new MediaStream([track]);
+            const canHear = inVoiceRef.current && !deafenedRef.current;
+            const vol = settingsRef.current.peerVolumes[bridgeInfo.sourcePeerId] ?? 1.0;
+            audioEl.muted = !canHear;
+            audioEl.volume = Math.min(1, Math.max(0, vol));
+            const sinkId = settingsRef.current.speakerDeviceId;
+            if (sinkId && "setSinkId" in audioEl) {
+              (audioEl as unknown as { setSinkId: (id: string) => Promise<void> })
+                .setSinkId(sinkId)
+                .catch(() => {});
+            }
+            if (canHear) {
+              audioEl.play().catch(() => {});
+            }
+            entry.relayedAudioEls.set(incomingStream.id, {
+              audioEl,
+              sourcePeerId: bridgeInfo.sourcePeerId,
+            });
+            track.onended = () => {
+              const cur = entry.relayedAudioEls.get(incomingStream.id);
+              if (cur && cur.audioEl === audioEl) {
+                audioEl.pause();
+                audioEl.srcObject = null;
+                audioEl.remove();
+                entry.relayedAudioEls.delete(incomingStream.id);
+              }
+            };
+            netLog(`Получен голос через мост: ${bridgeInfo.sourceName} (через ${entry.name})`);
           } else {
             // Replace ended tracks on voice rejoin so Chromium always plays the active mic track
             for (const old of entry.remoteAudioStream.getAudioTracks()) {
@@ -1274,6 +1381,12 @@ export function useMesh({
               }
             }
             entry.remoteAudioStream.addTrack(track);
+            entry.remoteVoiceTrack = track;
+            track.onended = () => {
+              if (entry.remoteVoiceTrack === track) {
+                entry.remoteVoiceTrack = undefined;
+              }
+            };
             attachRemoteAudio(peerId, entry, new MediaStream([track]));
           }
         } else if (track.kind === "video") {
@@ -1789,8 +1902,127 @@ export function useMesh({
       if (entry.gainNode) {
         entry.gainNode.gain.value = canHear && vol > 1.0 ? vol : 0;
       }
+      for (const rel of entry.relayedAudioEls.values()) {
+        const relVol = settings.peerVolumes[rel.sourcePeerId] ?? 1.0;
+        rel.audioEl.muted = !canHear;
+        rel.audioEl.volume = Math.min(1, Math.max(0, relVol));
+        if (settings.speakerDeviceId && "setSinkId" in rel.audioEl) {
+          (rel.audioEl as unknown as { setSinkId: (id: string) => Promise<void> })
+            .setSinkId(settings.speakerDeviceId)
+            .catch(() => {});
+        }
+        if (canHear && rel.audioEl.srcObject) {
+          rel.audioEl.play().catch(() => {});
+        } else {
+          rel.audioEl.pause();
+        }
+      }
     }
   }, [settings.peerVolumes, settings.speakerDeviceId, deafened, inVoice]);
+
+  // Automatic 1-hop Mesh Voice Bridge (SFU-lite):
+  // If friends B and C are both in voice with us (A) but cannot connect directly to each other,
+  // A transparently forwards B's voice track to C (and C's to B) with zero echo and zero servers.
+  useEffect(() => {
+    if (!inVoice) return;
+    const id = window.setInterval(() => {
+      if (!inVoiceRef.current) return;
+      const now = Date.now();
+      const healthyEntries = Array.from(entriesRef.current.values()).filter((e) =>
+        isEntryHealthy(e)
+      );
+
+      // 1) Share which peers we directly hear in voice
+      const directIds = healthyEntries
+        .filter((e) => e.inVoice && e.remoteVoiceTrack?.readyState === "live")
+        .map((e) => e.peerId);
+      for (const e of healthyEntries) {
+        sendOverChatDc(e, { type: "voice_links", peerIds: directIds });
+      }
+
+      // 2) Reconcile needed 1-hop bridges (only between bridge-capable peers!)
+      const activeVoice = healthyEntries.filter((e) => e.inVoice);
+      for (const target of healthyEntries) {
+        // Remove stale/unneeded bridges on this target
+        for (const [srcId, b] of Array.from(target.bridgedSenders.entries())) {
+          const src = entriesRef.current.get(srcId);
+          const stillNeeded =
+            target.inVoice &&
+            target.voiceBridgeCapable &&
+            src &&
+            isEntryHealthy(src) &&
+            src.inVoice &&
+            src.remoteVoiceTrack === b.track &&
+            b.track.readyState === "live" &&
+            !target.directVoicePeers.has(srcId);
+          // Single-bridge election: if another peer with lower peerId also sees both, yield
+          const higherPeerExists =
+            stillNeeded &&
+            src &&
+            activeVoice.some(
+              (x) =>
+                x.peerId !== srcId &&
+                x.peerId !== target.peerId &&
+                x.voiceBridgeCapable &&
+                x.directVoicePeers.has(srcId) &&
+                x.directVoicePeers.has(target.peerId) &&
+                x.peerId < localPeerIdRef.current
+            );
+          if (!stillNeeded || higherPeerExists) {
+            try {
+              target.pc.removeTrack(b.sender);
+            } catch {}
+            sendOverChatDc(target, { type: "bridge_stop", streamId: b.streamId });
+            target.bridgedSenders.delete(srcId);
+            netLog(`Голосовой мост остановлен: ${src?.name || srcId.slice(0, 8)} → ${target.name}`);
+          }
+        }
+
+        if (!target.inVoice || !target.voiceBridgeCapable || target.voiceLinksCount < 2) continue;
+        for (const src of activeVoice) {
+          if (src.peerId === target.peerId) continue;
+          const track = src.remoteVoiceTrack;
+          if (!track || track.readyState !== "live") continue;
+          if (target.directVoicePeers.has(src.peerId)) continue;
+          if (target.bridgedSenders.has(src.peerId)) continue;
+          // 4s grace so direct P2P gets first chance to connect without temporary bridging
+          const newestDc = Math.max(src.dcOpenedAt || 0, target.dcOpenedAt || 0);
+          if (newestDc > 0 && now - newestDc < 4000) continue;
+          const yieldToOther = activeVoice.some(
+            (x) =>
+              x.peerId !== src.peerId &&
+              x.peerId !== target.peerId &&
+              x.voiceBridgeCapable &&
+              x.directVoicePeers.has(src.peerId) &&
+              x.directVoicePeers.has(target.peerId) &&
+              x.peerId < localPeerIdRef.current
+          );
+          if (yieldToOther) continue;
+
+          try {
+            const relayStream = new MediaStream([track]);
+            // Send bridge_map BEFORE addTrack so target maps streamId before ontrack fires!
+            sendOverChatDc(target, {
+              type: "bridge_map",
+              streamId: relayStream.id,
+              sourcePeerId: src.peerId,
+              sourceName: src.name,
+            });
+            const sender = target.pc.addTrack(track, relayStream);
+            target.bridgedSenders.set(src.peerId, {
+              sender,
+              streamId: relayStream.id,
+              track,
+            });
+            netLog(`Голосовой мост: ${src.name} → ${target.name} (прямой P2P между ними недоступен)`);
+          } catch (err) {
+            netLog(`Ошибка голосового моста (${src.name} → ${target.name}): ${String(err)}`);
+          }
+        }
+      }
+    }, 3000);
+    return () => window.clearInterval(id);
+  }, [inVoice, sendOverChatDc]);
 
   useEffect(() => {
     applyLocalAudioEnabled();
@@ -2591,8 +2823,19 @@ export function useMesh({
     setLocalGateOpen(false);
     setLocalSendingRtp(false);
     setSpeakingPeers({});
-    // Immediately silence & pause every remote peer's audio playback on leave
+    // Immediately silence & pause every remote peer's audio playback on leave, and tear down bridges
     for (const entry of entriesRef.current.values()) {
+      for (const b of entry.bridgedSenders.values()) {
+        try {
+          entry.pc.removeTrack(b.sender);
+        } catch {}
+        sendOverChatDc(entry, { type: "bridge_stop", streamId: b.streamId });
+      }
+      entry.bridgedSenders.clear();
+      for (const rel of entry.relayedAudioEls.values()) {
+        rel.audioEl.muted = true;
+        rel.audioEl.pause();
+      }
       if (entry.audioEl) {
         entry.audioEl.muted = true;
         entry.audioEl.pause();
