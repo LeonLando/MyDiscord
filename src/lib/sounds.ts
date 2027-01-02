@@ -1,6 +1,7 @@
 function playToneSequence(notes: Array<{ freq: number; delay: number; dur: number; gain?: number }>) {
   try {
     const ctx = new AudioContext();
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
     const t0 = ctx.currentTime;
     for (const n of notes) {
       const osc = ctx.createOscillator();

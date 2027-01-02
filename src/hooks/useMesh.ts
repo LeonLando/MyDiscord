@@ -100,7 +100,8 @@ interface PeerConnEntry {
   voiceLinksCount: number;
   directVoicePeers: Set<string>;
   bridgedSenders: Map<string, { sender: RTCRtpSender; streamId: string; track: MediaStreamTrack }>;
-  incomingBridgeMap: Map<string, { sourcePeerId: string; sourceName: string }>;
+  incomingBridgeMap: Map<string, { sourcePeerId: string; sourceName: string; trackId?: string }>;
+  incomingBridgeTrackMap: Map<string, { sourcePeerId: string; sourceName: string; streamId: string }>;
   relayedAudioEls: Map<
     string,
     {
@@ -559,6 +560,7 @@ export function useMesh({
       }
       entry.relayedAudioEls.clear();
       entry.incomingBridgeMap.clear();
+      entry.incomingBridgeTrackMap.clear();
       entry.bridgedSenders.clear();
       entry.directVoicePeers.clear();
       entry.remoteVoiceTrack = undefined;
@@ -574,7 +576,7 @@ export function useMesh({
             other.pc.removeTrack(b.sender);
           } catch {}
           if (other.chatDc?.readyState === "open") {
-            other.chatDc.send(JSON.stringify({ type: "bridge_stop", streamId: b.streamId }));
+            other.chatDc.send(JSON.stringify({ type: "bridge_stop", streamId: b.streamId, trackId: b.track.id }));
           }
           other.bridgedSenders.delete(peerId);
         }
@@ -1107,12 +1109,24 @@ export function useMesh({
           const list = Array.isArray(msg.peerIds) ? msg.peerIds : [];
           entry.directVoicePeers = new Set(list.filter((id: unknown) => typeof id === "string"));
         } else if (msg.type === "bridge_map" && typeof msg.streamId === "string" && typeof msg.sourcePeerId === "string") {
-          entry.incomingBridgeMap.set(msg.streamId, {
+          const info = {
             sourcePeerId: msg.sourcePeerId,
             sourceName: typeof msg.sourceName === "string" ? msg.sourceName : "Друг",
-          });
+            trackId: typeof msg.trackId === "string" ? msg.trackId : undefined,
+          };
+          entry.incomingBridgeMap.set(msg.streamId, info);
+          if (info.trackId) {
+            entry.incomingBridgeTrackMap.set(info.trackId, {
+              sourcePeerId: info.sourcePeerId,
+              sourceName: info.sourceName,
+              streamId: msg.streamId,
+            });
+          }
         } else if (msg.type === "bridge_stop" && typeof msg.streamId === "string") {
+          const prevMap = entry.incomingBridgeMap.get(msg.streamId);
           entry.incomingBridgeMap.delete(msg.streamId);
+          if (prevMap?.trackId) entry.incomingBridgeTrackMap.delete(prevMap.trackId);
+          if (typeof msg.trackId === "string") entry.incomingBridgeTrackMap.delete(msg.trackId);
           const rel = entry.relayedAudioEls.get(msg.streamId);
           if (rel) {
             try {
@@ -1264,6 +1278,7 @@ export function useMesh({
         directVoicePeers: new Set(),
         bridgedSenders: new Map(),
         incomingBridgeMap: new Map(),
+        incomingBridgeTrackMap: new Map(),
         relayedAudioEls: new Map(),
         joinedAt: Date.now(),
         appVersion: "",
@@ -1338,17 +1353,20 @@ export function useMesh({
         if (track.kind === "audio") {
           const incomingStream = ev.streams[0];
           const isScreenAudio = incomingStream && incomingStream.getVideoTracks().length > 0;
-          const bridgeInfo = incomingStream ? entry.incomingBridgeMap.get(incomingStream.id) : undefined;
+          const byStream = incomingStream ? entry.incomingBridgeMap.get(incomingStream.id) : undefined;
+          const byTrack = entry.incomingBridgeTrackMap.get(track.id);
+          const bridgeInfo = byStream || byTrack;
+          const bridgeKey = incomingStream?.id || byTrack?.streamId || track.id;
           if (isScreenAudio) {
             entry.remoteScreenStream.addTrack(track);
             setRemoteScreens((prev) => ({
               ...prev,
               [peerId]: new MediaStream(entry.remoteScreenStream.getTracks()),
             }));
-          } else if (bridgeInfo && incomingStream) {
+          } else if (bridgeInfo) {
             // Relayed 1-hop voice track from a friend who cannot reach us directly.
             // NEVER store in entry.remoteVoiceTrack (prevents multi-hop echo loops).
-            const existingRel = entry.relayedAudioEls.get(incomingStream.id);
+            const existingRel = entry.relayedAudioEls.get(bridgeKey);
             if (existingRel) {
               try {
                 existingRel.sourceNode?.disconnect();
@@ -1389,14 +1407,14 @@ export function useMesh({
               relAnalyser.fftSize = 256;
               relSource.connect(relAnalyser);
             } catch {}
-            entry.relayedAudioEls.set(incomingStream.id, {
+            entry.relayedAudioEls.set(bridgeKey, {
               audioEl,
               sourcePeerId: bridgeInfo.sourcePeerId,
               analyser: relAnalyser,
               sourceNode: relSource,
             });
             track.onended = () => {
-              const cur = entry.relayedAudioEls.get(incomingStream.id);
+              const cur = entry.relayedAudioEls.get(bridgeKey);
               if (cur && cur.audioEl === audioEl) {
                 try {
                   cur.sourceNode?.disconnect();
@@ -1404,7 +1422,7 @@ export function useMesh({
                 audioEl.pause();
                 audioEl.srcObject = null;
                 audioEl.remove();
-                entry.relayedAudioEls.delete(incomingStream.id);
+                entry.relayedAudioEls.delete(bridgeKey);
               }
             };
             netLog(`Получен голос через мост: ${bridgeInfo.sourceName} (через ${entry.name})`);
@@ -2012,7 +2030,7 @@ export function useMesh({
             try {
               target.pc.removeTrack(b.sender);
             } catch {}
-            sendOverChatDc(target, { type: "bridge_stop", streamId: b.streamId });
+            sendOverChatDc(target, { type: "bridge_stop", streamId: b.streamId, trackId: b.track.id });
             target.bridgedSenders.delete(srcId);
             netLog(`Голосовой мост остановлен: ${src?.name || srcId.slice(0, 8)} → ${target.name}`);
             mutatedTarget = true;
@@ -2065,6 +2083,7 @@ export function useMesh({
             sendOverChatDc(target, {
               type: "bridge_map",
               streamId: relayStream.id,
+              trackId: track.id,
               sourcePeerId: src.peerId,
               sourceName: src.name,
             });
@@ -2905,7 +2924,7 @@ export function useMesh({
         try {
           entry.pc.removeTrack(b.sender);
         } catch {}
-        sendOverChatDc(entry, { type: "bridge_stop", streamId: b.streamId });
+        sendOverChatDc(entry, { type: "bridge_stop", streamId: b.streamId, trackId: b.track.id });
       }
       entry.bridgedSenders.clear();
       for (const rel of entry.relayedAudioEls.values()) {
