@@ -59,6 +59,7 @@ import { MessageItem } from "./components/MessageItem";
 import { NetworkMonitorModal } from "./components/NetworkMonitorModal";
 import { AddRoomModal } from "./components/AddRoomModal";
 import { MediaGalleryModal } from "./components/MediaGalleryModal";
+import { sounds } from "./lib/sounds";
 
 function roomAvatarColor(roomId: string): string {
   const palette = ["#5865F2", "#3BA55C", "#9B59B6", "#E67E22", "#1ABC9C", "#EB459E", "#3498DB", "#F47B67"];
@@ -76,25 +77,12 @@ function roomInitials(name: string): string {
   return (words[0][0] + words[1][0]).toUpperCase();
 }
 
-function playBeep(freq = 540, duration = 0.08) {
-  try {
-    const ctx = new AudioContext();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.frequency.value = freq;
-    gain.gain.value = 0.05;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + duration);
-    setTimeout(() => ctx.close().catch(() => {}), 200);
-  } catch {}
-}
-
 export default function App() {
   const [loading, setLoading] = useState(true);
   const [appVersion, setAppVersion] = useState("0.1.0");
   const [localPeerId, setLocalPeerId] = useState("");
+  const localPeerIdRef = useRef("");
+  localPeerIdRef.current = localPeerId;
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [room, setRoom] = useState<RoomConfig | null>(null);
   const [rooms, setRooms] = useState<RoomConfig[]>([]);
@@ -235,7 +223,13 @@ export default function App() {
           }
         }
       }
-      if (settingsRef.current?.soundEffects) playBeep(460, 0.06);
+      if (
+        settingsRef.current?.soundEffects &&
+        msg.authorId !== localPeerIdRef.current &&
+        Date.now() - msg.createdAt < 30_000
+      ) {
+        sounds.message();
+      }
     },
     [pushToast]
   );

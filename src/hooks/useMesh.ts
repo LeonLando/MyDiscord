@@ -101,7 +101,15 @@ interface PeerConnEntry {
   directVoicePeers: Set<string>;
   bridgedSenders: Map<string, { sender: RTCRtpSender; streamId: string; track: MediaStreamTrack }>;
   incomingBridgeMap: Map<string, { sourcePeerId: string; sourceName: string }>;
-  relayedAudioEls: Map<string, { audioEl: HTMLAudioElement; sourcePeerId: string }>;
+  relayedAudioEls: Map<
+    string,
+    {
+      audioEl: HTMLAudioElement;
+      sourcePeerId: string;
+      analyser?: AnalyserNode;
+      sourceNode?: MediaStreamAudioSourceNode;
+    }
+  >;
   iceRestartTimer?: number;
   lastVoiceRenegAt?: number;
   lastAudioBytesSent?: number;
@@ -542,6 +550,9 @@ export function useMesh({
         entry.audioEl.remove();
       }
       for (const rel of entry.relayedAudioEls.values()) {
+        try {
+          rel.sourceNode?.disconnect();
+        } catch {}
         rel.audioEl.pause();
         rel.audioEl.srcObject = null;
         rel.audioEl.remove();
@@ -1104,6 +1115,9 @@ export function useMesh({
           entry.incomingBridgeMap.delete(msg.streamId);
           const rel = entry.relayedAudioEls.get(msg.streamId);
           if (rel) {
+            try {
+              rel.sourceNode?.disconnect();
+            } catch {}
             rel.audioEl.pause();
             rel.audioEl.srcObject = null;
             rel.audioEl.remove();
@@ -1336,16 +1350,20 @@ export function useMesh({
             // NEVER store in entry.remoteVoiceTrack (prevents multi-hop echo loops).
             const existingRel = entry.relayedAudioEls.get(incomingStream.id);
             if (existingRel) {
+              try {
+                existingRel.sourceNode?.disconnect();
+              } catch {}
               existingRel.audioEl.pause();
               existingRel.audioEl.srcObject = null;
               existingRel.audioEl.remove();
             }
+            const relStream = new MediaStream([track]);
             const audioEl = document.createElement("audio");
             audioEl.autoplay = true;
             (audioEl as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
             audioEl.style.display = "none";
             document.body.appendChild(audioEl);
-            audioEl.srcObject = new MediaStream([track]);
+            audioEl.srcObject = relStream;
             const canHear = inVoiceRef.current && !deafenedRef.current;
             const vol = settingsRef.current.peerVolumes[bridgeInfo.sourcePeerId] ?? 1.0;
             audioEl.muted = !canHear;
@@ -1359,13 +1377,30 @@ export function useMesh({
             if (canHear) {
               audioEl.play().catch(() => {});
             }
+            let relAnalyser: AnalyserNode | undefined;
+            let relSource: MediaStreamAudioSourceNode | undefined;
+            try {
+              if (!entry.audioCtx) {
+                entry.audioCtx = new AudioContext();
+              }
+              entry.audioCtx.resume().catch(() => {});
+              relSource = entry.audioCtx.createMediaStreamSource(relStream);
+              relAnalyser = entry.audioCtx.createAnalyser();
+              relAnalyser.fftSize = 256;
+              relSource.connect(relAnalyser);
+            } catch {}
             entry.relayedAudioEls.set(incomingStream.id, {
               audioEl,
               sourcePeerId: bridgeInfo.sourcePeerId,
+              analyser: relAnalyser,
+              sourceNode: relSource,
             });
             track.onended = () => {
               const cur = entry.relayedAudioEls.get(incomingStream.id);
               if (cur && cur.audioEl === audioEl) {
+                try {
+                  cur.sourceNode?.disconnect();
+                } catch {}
                 audioEl.pause();
                 audioEl.srcObject = null;
                 audioEl.remove();
@@ -1941,8 +1976,13 @@ export function useMesh({
       }
 
       // 2) Reconcile needed 1-hop bridges (only between bridge-capable peers!)
+      // Guard signalingState === "stable" && !makingOffer and perform at most 1 mutation
+      // per target per tick so SDP renegotiation never silently drops a bridge offer!
       const activeVoice = healthyEntries.filter((e) => e.inVoice);
       for (const target of healthyEntries) {
+        if (target.pc.signalingState !== "stable" || target.makingOffer) continue;
+        let mutatedTarget = false;
+
         // Remove stale/unneeded bridges on this target
         for (const [srcId, b] of Array.from(target.bridgedSenders.entries())) {
           const src = entriesRef.current.get(srcId);
@@ -1975,8 +2015,28 @@ export function useMesh({
             sendOverChatDc(target, { type: "bridge_stop", streamId: b.streamId });
             target.bridgedSenders.delete(srcId);
             netLog(`Голосовой мост остановлен: ${src?.name || srcId.slice(0, 8)} → ${target.name}`);
+            mutatedTarget = true;
+            break;
+          }
+          // Self-heal if a glare collision left this bridged sender unnegotiated
+          const tr = target.pc.getTransceivers().find((t) => t.sender === b.sender);
+          if (tr && tr.currentDirection !== "sendonly" && tr.currentDirection !== "sendrecv") {
+            target.makingOffer = true;
+            target.pc
+              .setLocalDescription()
+              .then(() => {
+                sendOverChatDc(target, { type: "rtc_desc", description: tuneDesc(target.pc.localDescription) });
+                netLog(`Автоповтор SDP (мост ${src?.name || srcId.slice(0, 8)} → ${target.name})`);
+              })
+              .catch(() => {})
+              .finally(() => {
+                target.makingOffer = false;
+              });
+            mutatedTarget = true;
+            break;
           }
         }
+        if (mutatedTarget) continue;
 
         if (!target.inVoice || !target.voiceBridgeCapable || target.voiceLinksCount < 2) continue;
         for (const src of activeVoice) {
@@ -2015,6 +2075,7 @@ export function useMesh({
               track,
             });
             netLog(`Голосовой мост: ${src.name} → ${target.name} (прямой P2P между ними недоступен)`);
+            break;
           } catch (err) {
             netLog(`Ошибка голосового моста (${src.name} → ${target.name}): ${String(err)}`);
           }
@@ -2202,24 +2263,39 @@ export function useMesh({
 
       const next: Record<string, boolean> = {};
       for (const [peerId, entry] of entriesRef.current.entries()) {
-        if (!entry.analyser || !entry.inVoice || entry.muted || entry.deafened) {
-          next[peerId] = false;
-          continue;
-        }
         if (entry.audioCtx && entry.audioCtx.state === "suspended") {
           entry.audioCtx.resume().catch(() => {});
         }
-        const buf = new Uint8Array(entry.analyser.frequencyBinCount);
-        entry.analyser.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i] - 128) / 128;
-          sum += v * v;
-        }
-        if (Math.sqrt(sum / buf.length) > 0.008) {
-          peerHoldUntil[peerId] = now + 220;
+        if (entry.analyser && entry.inVoice && !entry.muted && !entry.deafened) {
+          const buf = new Uint8Array(entry.analyser.frequencyBinCount);
+          entry.analyser.getByteTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const v = (buf[i] - 128) / 128;
+            sum += v * v;
+          }
+          if (Math.sqrt(sum / buf.length) > 0.008) {
+            peerHoldUntil[peerId] = now + 220;
+          }
         }
         next[peerId] = now < (peerHoldUntil[peerId] || 0);
+        // Also detect speaking activity on any 1-hop bridged voice streams!
+        for (const rel of entry.relayedAudioEls.values()) {
+          if (!rel.analyser) continue;
+          const buf = new Uint8Array(rel.analyser.frequencyBinCount);
+          rel.analyser.getByteTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const v = (buf[i] - 128) / 128;
+            sum += v * v;
+          }
+          if (Math.sqrt(sum / buf.length) > 0.008) {
+            peerHoldUntil[rel.sourcePeerId] = now + 220;
+          }
+          if (now < (peerHoldUntil[rel.sourcePeerId] || 0)) {
+            next[rel.sourcePeerId] = true;
+          }
+        }
       }
       setSpeakingPeers(next);
     }, 75);
@@ -2847,7 +2923,7 @@ export function useMesh({
     broadcastVoiceState();
     if (settingsRef.current.soundEffects) sounds.voiceLeave();
     netLog("Выход из голоса");
-  }, [broadcastVoiceState, stopScreenShare]);
+  }, [broadcastVoiceState, sendOverChatDc, stopScreenShare]);
 
   const toggleMute = useCallback(() => {
     const next = !mutedRef.current;
